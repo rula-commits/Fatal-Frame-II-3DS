@@ -1,0 +1,13 @@
+/src/
+/game/
+/obj/
+/out/
+/cia/banner_cgfx_header.bin
+__pycache__/
+*.bin
+!/gen/*
+*.BIN
+*.iso
+SLUS*
+SLPS*
+log.txt
