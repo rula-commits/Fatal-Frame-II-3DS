@@ -1,0 +1,4365 @@
+diff --git a/vita/media/movie_vita.cpp b/vita/media/movie_vita.cpp
+index dac816b..957806c 100644
+--- a/vita/media/movie_vita.cpp
++++ b/vita/media/movie_vita.cpp
+@@ -35,12 +35,25 @@ extern "C" {
+ 
+ #include <psp2/kernel/processmgr.h>
+ 
++#ifdef __3DS__
++/* port/movie_3ds.cpp */
++extern "C" int  PortMoviePicture(const uint8_t *const plane[3], const int stride[3], int w, int h);
++extern "C" void PortMovieEnd(void);
++extern "C" void PortMovieBegin(void);
++#endif
++
+ #include <deque>
+ #include <vector>
+ 
+ namespace
+ {
++#ifdef __3DS__
++constexpr int kReadyPictures = 8; /* a quarter the size each */
++constexpr int kHalve = 1;         /* decode at half width and height: what the screen shows */
++#else
+ constexpr int kReadyPictures = 4;
++constexpr int kHalve = 0;
++#endif
+ 
+ struct Decoder
+ {
+@@ -60,6 +73,8 @@ struct Decoder
+     AVFrame              *shown = nullptr; /* waiting for the renderer */
+ 
+     /* figures for the log */
++    double   film_time = 0.0, film_picture_s = 0.0; /* the game thread's clock */
++    uint32_t skipped = 0;
+     uint32_t decoded = 0, presented = 0, dropped = 0, copied = 0;
+     uint64_t decode_us = 0, decode_max_us = 0;
+     int      width = 0, height = 0;
+@@ -106,6 +121,9 @@ bool Quitting()
+  * real Cortex-A9 passes this and keeps the NEON transform. */
+ bool NeonIdctWorks()
+ {
++#ifdef __3DS__
++    return true;
++#else
+     const int32_t a[4] = {0x50000, 0x60000, 0x70000, 0x80000};
+     const int32_t b[4] = {0x10000, 0x10000, 0x10000, 0x10000};
+     int16_t       out[4] = {-1, -1, -1, -1};
+@@ -117,10 +135,11 @@ bool NeonIdctWorks()
+                      : "r"(out), "r"(a), "r"(b)
+                      : "d0", "d1", "d2", "d3", "d4", "memory");
+     return out[0] == 4 && out[1] == 5 && out[2] == 6 && out[3] == 7;
++#endif
+ }
+ 
+ /* Queue every picture the decoder has; waits while the queue is full. */
+-void Drain(AVCodecContext *ctx, AVFrame *frame, uint64_t *from)
++void Drain(AVCodecContext *ctx, AVFrame *frame, uint64_t *from, int64_t *place, int *left_out)
+ {
+     while (avcodec_receive_frame(ctx, frame) == 0)
+     {
+@@ -138,6 +157,10 @@ void Drain(AVCodecContext *ctx, AVFrame *frame, uint64_t *from)
+             break;
+         }
+         av_frame_move_ref(keep, frame);
++        /* Its place in the film: a picture left out came just before this one. */
++        *place += *left_out;
++        *left_out = 0;
++        keep->pts = (*place)++;
+ 
+         SDL_LockMutex(d.lock);
+         while (d.ready.size() >= kReadyPictures && !d.quit)
+@@ -166,8 +189,14 @@ int SDLCALL DecodeThread(void *)
+     if (ctx != nullptr)
+     {
+         /* Slice threads only: frame threads would hold pictures back. */
++#ifdef __3DS__
++        ctx->thread_count = 1;
++        ctx->lowres = kHalve;
++        ctx->flags2 |= AV_CODEC_FLAG2_FAST;
++#else
+         ctx->thread_count = 3;
+         ctx->thread_type = FF_THREAD_SLICE;
++#endif
+         if (!NeonIdctWorks())
+         {
+             VitaLog("movie: vsubhn gives the wrong answer here (emulator): using the C IDCT");
+@@ -186,6 +215,8 @@ int SDLCALL DecodeThread(void *)
+     {
+         std::vector<uint8_t> chunk;
+         uint64_t             from = 0;
++        int64_t              place = 0;
++        int                  left_out = 0;
+         for (;;)
+         {
+             SDL_LockMutex(d.lock);
+@@ -220,8 +251,22 @@ int SDLCALL DecodeThread(void *)
+                 {
+                     packet->data = out;
+                     packet->size = out_size;
++                    /* Behind the film: leave out a picture no other is made from. */
++                    if (parser->pict_type == AV_PICTURE_TYPE_B)
++                    {
++                        SDL_LockMutex(d.lock);
++                        const bool late = d.film_picture_s > 0.0 && d.ready.empty() &&
++                                          d.film_time > (double)(place + 2) * d.film_picture_s;
++                        SDL_UnlockMutex(d.lock);
++                        if (late)
++                        {
++                            left_out++;
++                            d.skipped++;
++                            continue;
++                        }
++                    }
+                     avcodec_send_packet(ctx, packet);
+-                    Drain(ctx, frame, &from);
++                    Drain(ctx, frame, &from, &place, &left_out);
+                 }
+                 else if (used == 0)
+                 {
+@@ -249,6 +294,7 @@ double AdvanceClock()
+ {
+     const uint64_t now = sceKernelGetProcessTimeWide();
+     double         step = c.last_us != 0 ? (double)(now - c.last_us) / 1e6 : 0.0;
++    const double   passed = step;
+     c.last_us = now;
+     if (step > 0.1) step = 0.1; /* a pause or a stall is not film time */
+ 
+@@ -260,7 +306,13 @@ double AdvanceClock()
+     {
+         const uint32_t offset = MioPan_VoiceAutoDmaGetOffset(c.core);
+         advanced = (offset + c.ring - c.offset) % c.ring;
+-        c.offset = offset;
++        /* The position is what was mixed less what still waits to be heard, and
++         * steps back a little when a mix is handed over before it is counted.
++         * That is not a trip around the ring: wait for it to come forward. */
++        if (advanced > c.ring / 2 && passed < (double)c.ring / 192000.0 / 2.5)
++            advanced = 0;
++        else
++            c.offset = offset;
+     }
+ 
+     if (advanced != 0)
+@@ -299,6 +351,16 @@ double AdvanceClock()
+ } // namespace
+ 
+ /* iop_libsd.cpp starts and stops the movie's sound here. */
++#ifdef __3DS__
++extern "C" void PortMovieSoundStarts(int core, unsigned size, unsigned start_off)
++{
++    c.core = core;
++    c.ring = size - size % 1024;
++    c.offset = c.ring != 0 ? (start_off % c.ring) / 4 * 4 : 0;
++    c.armed = true;
++}
++extern "C" void PortMovieSoundStops(void) { c.armed = false; }
++#else
+ extern "C" void __real_MioPan_VoiceAutoDmaStart(int core, void *ring, u_int size, u_int start_off);
+ extern "C" void __wrap_MioPan_VoiceAutoDmaStart(int core, void *ring, u_int size, u_int start_off)
+ {
+@@ -314,6 +376,7 @@ extern "C" void __wrap_MioPan_VoiceAutoDmaStop(int core)
+     __real_MioPan_VoiceAutoDmaStop(core);
+     c.armed = false;
+ }
++#endif
+ 
+ bool VitaMovieCopyFrame(uint8_t *y, uint8_t *u, uint8_t *v, int w, int h)
+ {
+@@ -341,8 +404,26 @@ bool VitaMovieCopyFrame(uint8_t *y, uint8_t *u, uint8_t *v, int w, int h)
+     return true;
+ }
+ 
++#ifdef __3DS__
++/* The renderer, once a drawn picture: hands the newest due one to the chip that
++ * turns it into colours. */
++extern "C" void PortMovieDue(void)
++{
++    SDL_LockMutex(d.lock);
++    AVFrame *f = d.shown;
++    d.shown = nullptr;
++    SDL_UnlockMutex(d.lock);
++    if (f == nullptr) return;
++    if (PortMoviePicture(f->data, f->linesize, f->width, f->height)) d.copied++;
++    av_frame_free(&f);
++}
++#endif
++
+ void MioPanMpegVideoReset(void)
+ {
++#ifdef __3DS__
++    PortMovieEnd();
++#endif
+     if (d.thread != nullptr)
+     {
+         SDL_LockMutex(d.lock);
+@@ -354,9 +435,9 @@ void MioPanMpegVideoReset(void)
+     }
+     if (d.presented != 0)
+     {
+-        VitaLog("movie: end, %dx%d, %u decoded, %u presented, %u dropped, %u drawn, "
++        VitaLog("movie: end, %dx%d, %u left out, %u decoded, %u presented, %u dropped, %u drawn, "
+                 "film %.2f s, decode %u us/picture (max %u), late %.0f ms, early %.0f ms",
+-                d.width, d.height, (unsigned)d.decoded, (unsigned)d.presented,
++                d.width, d.height, (unsigned)d.skipped, (unsigned)d.decoded, (unsigned)d.presented,
+                 (unsigned)d.dropped, (unsigned)d.copied, c.time,
+                 (unsigned)(d.decode_us / (d.decoded ? d.decoded : 1)), (unsigned)d.decode_max_us,
+                 c.worst_late_s * 1e3, c.worst_early_s * 1e3);
+@@ -367,12 +448,18 @@ void MioPanMpegVideoReset(void)
+     d.input.clear();
+     d.input_bytes = 0;
+     d.quit = d.failed = d.busy = false;
++    d.film_time = d.film_picture_s = 0.0;
++    d.skipped = 0;
+     d.decoded = d.presented = d.dropped = d.copied = 0;
+     d.decode_us = d.decode_max_us = 0;
+     SDL_UnlockMutex(d.lock);
+     c = Clock();
+ }
+ 
++#ifdef __3DS__
++extern "C" void PortMovieStop(void) { MioPanMpegVideoReset(); } /* the program ends */
++#endif
++
+ void MioPanMpegVideoFeed(const u_char *data, u_int len)
+ {
+     if (data == NULL || len == 0)
+@@ -381,6 +468,9 @@ void MioPanMpegVideoFeed(const u_char *data, u_int len)
+     }
+     if (d.thread == nullptr)
+     {
++#ifdef __3DS__
++        PortMovieBegin();
++#endif
+         d.thread = SDL_CreateThread(DecodeThread, "movie_decode", nullptr);
+         if (d.thread == nullptr)
+         {
+@@ -447,7 +537,9 @@ int MioPanMpegVideoGetPicture(sceMpeg *mp, sceIpuRGB32 *rgb32, int qwc)
+ 
+     SDL_LockMutex(d.lock);
+     /* The newest picture that is due; older due ones are dropped. */
+-    while (!d.ready.empty() && (double)c.index * c.frame_s <= time + c.frame_s * 0.5)
++    d.film_time = time;
++    d.film_picture_s = c.frame_s;
++    while (!d.ready.empty() && (double)d.ready.front()->pts * c.frame_s <= time + c.frame_s * 0.5)
+     {
+         if (show != nullptr)
+         {
+@@ -455,8 +547,8 @@ int MioPanMpegVideoGetPicture(sceMpeg *mp, sceIpuRGB32 *rgb32, int qwc)
+             d.dropped++;
+         }
+         show = d.ready.front();
++        c.index = (uint32_t)show->pts + 1;
+         d.ready.pop_front();
+-        c.index++;
+     }
+     if (show != nullptr)
+     {
+@@ -466,8 +558,8 @@ int MioPanMpegVideoGetPicture(sceMpeg *mp, sceIpuRGB32 *rgb32, int qwc)
+         av_frame_free(&d.shown);
+         d.shown = show;
+         d.presented++;
+-        mp->width = show->width;
+-        mp->height = show->height;
++        mp->width = show->width << kHalve;
++        mp->height = show->height << kHalve;
+         SDL_BroadcastCondition(d.changed);
+     }
+     SDL_UnlockMutex(d.lock);
+@@ -483,9 +575,9 @@ int MioPanMpegVideoGetPicture(sceMpeg *mp, sceIpuRGB32 *rgb32, int qwc)
+     }
+     if (d.presented % 150 == 0)
+     {
+-        VitaLog("movie: %u presented, %u dropped, film %.2f s of %.2f s wall, sound %s, "
++        VitaLog("movie: %u presented, %u dropped, %u left out, film %.2f s of %.2f s wall, sound %s, "
+                 "decode %u us/picture (max %u), late %.0f ms",
+-                (unsigned)d.presented, (unsigned)d.dropped, c.time,
++                (unsigned)d.presented, (unsigned)d.dropped, (unsigned)d.skipped, c.time,
+                 (double)(sceKernelGetProcessTimeWide() - c.first_us) / 1e6,
+                 c.audio ? "clock" : "no", (unsigned)(d.decode_us / (d.decoded ? d.decoded : 1)),
+                 (unsigned)d.decode_max_us, c.worst_late_s * 1e3);
+diff --git a/vita/platform/vita_port.h b/vita/platform/vita_port.h
+index 0692179..78631da 100644
+--- a/vita/platform/vita_port.h
++++ b/vita/platform/vita_port.h
+@@ -4,7 +4,11 @@
+ 
+ #include <stdint.h>
+ 
++#ifdef __3DS__
++#define VITA_DATA_DIR "sdmc:/fatalframe2/"
++#else
+ #define VITA_DATA_DIR "ux0:data/MioPan/"
++#endif
+ 
+ /* What the null renderer saw during one game tick. */
+ struct VitaFrameCounts
+diff --git a/zero_rom/zero2np/src/graphics/effect/effect_oth.c b/zero_rom/zero2np/src/graphics/effect/effect_oth.c
+index df346d4..110439a 100644
+--- a/zero_rom/zero2np/src/graphics/effect/effect_oth.c
++++ b/zero_rom/zero2np/src/graphics/effect/effect_oth.c
+@@ -55,6 +55,9 @@
+ #include "../../miopan/rendering/miopan_renderer.h"  /* host draw bridges */
+ #ifdef __vita__
+ #include "vita_lit.h"                          /* VitaDrawParticles */
++#ifdef __3DS__
++extern "C" int port_skip_draw; /* port/main_3ds.cpp */
++#endif
+ #endif
+ 
+ SINGLE_LINK_LIST ItemEffectList;                                /* data 2fc6f0 */
+@@ -2311,7 +2314,11 @@ static void *ManyCandleCtrl(MANY_CANDLE_CTRL *pCandleCtrl)
+      * loop below reach nothing here, so neither they nor the sort is made. */
+     static VitaFlame aFlare[120];
+     static VitaFlame aFlame[120];
++#ifdef __3DS__
++    const int bBatch = 1;
++#else
+     const int bBatch = g_vitaOpt7;
++#endif
+ #endif
+ 
+     pCam    = gra3dGetCamera();                                 /* 1247 */
+@@ -5833,6 +5840,22 @@ int draw_distortion_particles2(float (*matLocalScreen)[4],
+ 
+     (void)screen_size; (void)ones; (void)st_add; (void)st_scale;
+ 
++#ifdef __3DS__
++    /* PORT: a step that is not drawn only needs the count. */
++    if (port_skip_draw)
++    {
++        num = 0;
++        for (i = 0; i < t_particles; i++)
++        {
++            if (pPartTop[i].color[3] > 0.0f)
++            {
++                num++;
++            }
++        }
++        return num;
++    }
++#endif
++
+ #ifdef __vita__
+     /* A thousand flames a frame outdoors: the same tests and corners as below,
+      * handed over together, and no packet, which nothing here would read. */
+@@ -5843,7 +5866,21 @@ int draw_distortion_particles2(float (*matLocalScreen)[4],
+         int n = 0;
+ 
+         num = 0;
++#ifdef __3DS__
++        /* PORT: far away a flame is a few dots, and two hundred squares of it look
++         * no different from fifty that are four times as strong. */
++        const float away = matLocalScreen[3][3];
++        const float wide = away > 0.0f ? psize / away : 100.0f;
++        const int   step = wide < 6.0f ? 8 : wide < 12.0f ? 4 : wide < 24.0f ? 2 : 1;
+         for (i = 0; i < t_particles; i++)
++        {
++            num += pPartTop[i].color[3] > 0.0f;
++        }
++        const int all = num;
++        for (i = 0; i < t_particles; i += step)
++#else
++        for (i = 0; i < t_particles; i++)
++#endif
+         {
+             const PARTICLE *p = &pPartTop[i];
+             float clip[4], screen[4], q, half;
+@@ -5882,6 +5919,23 @@ int draw_distortion_particles2(float (*matLocalScreen)[4],
+                 out->rgba[2] = (u_char)(int)p->color[2];
+             }
+             out->rgba[3] = (u_char)(int)p->color[3];
++#ifdef __3DS__
++            if (step > 1)
++            {
++                float a = p->color[3] * (float)step, over = 1.0f;
++                if (a > 255.0f)
++                {
++                    over = a / 255.0f;
++                    a = 255.0f;
++                }
++                out->rgba[3] = (u_char)(int)a;
++                for (int c = 0; c < 3; c++)
++                {
++                    const float v = (float)out->rgba[c] * over;
++                    out->rgba[c] = (u_char)(int)(v > 255.0f ? 255.0f : v);
++                }
++            }
++#endif
+             if (n == 128)
+             {
+                 VitaDrawParticles((const sceGsTex0 *)&tex0, batch, n);
+@@ -5892,6 +5946,9 @@ int draw_distortion_particles2(float (*matLocalScreen)[4],
+         {
+             VitaDrawParticles((const sceGsTex0 *)&tex0, batch, n);
+         }
++#ifdef __3DS__
++        num = all;
++#endif
+         return num;
+     }
+ #endif
+diff --git a/zero_rom/zero2np/src/graphics/effect/effect_scr.c b/zero_rom/zero2np/src/graphics/effect/effect_scr.c
+index c36e494..193d20d 100644
+--- a/zero_rom/zero2np/src/graphics/effect/effect_scr.c
++++ b/zero_rom/zero2np/src/graphics/effect/effect_scr.c
+@@ -2507,26 +2507,26 @@ void SubDither3(int type, float alp, float spd, u_char alpmx, u_char colmx)
+        MioPan_Rand() or every later draw from that stream moves. */
+     MioPan_RendererFilmGrainBegin(alpmx, colmx);
+ 
+-    ds.u1 = (u_short)(u_int)(cx * 16.0f);
+-    ds.v1 = (u_short)(u_int)(cy * 16.0f);
+-    ds.u2 = (u_short)(u_int)((cx + uspan) * 16.0f);
+-    ds.v2 = (u_short)(u_int)((cy + vspan) * 16.0f);
++    ds.u1 = (u_short)(int)(cx * 16.0f);
++    ds.v1 = (u_short)(int)(cy * 16.0f);
++    ds.u2 = (u_short)(int)((cx + uspan) * 16.0f);
++    ds.v2 = (u_short)(int)((cy + vspan) * 16.0f);
+     fa = sinf((cnf * 3.1415925f) / 180.0f) * alp + alp;
+     ds.alp = (u_char)(u_int)fa;
+     DispSprD2(&ds);
+ 
+-    ds.u1 = (u_short)(u_int)((cx + 64.0f) * 16.0f);
+-    ds.v1 = (u_short)(u_int)(cy * 16.0f);
+-    ds.u2 = (u_short)(u_int)((cx + 64.0f + uspan) * 16.0f);
+-    ds.v2 = (u_short)(u_int)((cy + vspan) * 16.0f);
++    ds.u1 = (u_short)(int)((cx + 64.0f) * 16.0f);
++    ds.v1 = (u_short)(int)(cy * 16.0f);
++    ds.u2 = (u_short)(int)((cx + 64.0f + uspan) * 16.0f);
++    ds.v2 = (u_short)(int)((cy + vspan) * 16.0f);
+     fa = sinf(((cnf + 120.0f) * 3.1415925f) / 180.0f) * alp + alp;
+     ds.alp = (u_char)(u_int)fa;
+     DispSprD2(&ds);
+ 
+-    ds.u1 = (u_short)(u_int)(cx * 16.0f);
+-    ds.v1 = (u_short)(u_int)((cy + 64.0f) * 16.0f);
+-    ds.u2 = (u_short)(u_int)((cx + uspan) * 16.0f);
+-    ds.v2 = (u_short)(u_int)((cy + 64.0f + vspan) * 16.0f);
++    ds.u1 = (u_short)(int)(cx * 16.0f);
++    ds.v1 = (u_short)(int)((cy + 64.0f) * 16.0f);
++    ds.u2 = (u_short)(int)((cx + uspan) * 16.0f);
++    ds.v2 = (u_short)(int)((cy + 64.0f + vspan) * 16.0f);
+     fa = sinf(((cnf + 240.0f) * 3.1415925f) / 180.0f) * alp + alp;
+     ds.alp = (u_char)(u_int)fa;
+     DispSprD2(&ds);
+@@ -2595,6 +2595,8 @@ void SetDither3(EFFECT_CONT *ec)                            /* ROM 2212..2243 */
+ 
+ /* The type-8 variant: no finder freeze, doubled parallax, swapped axes.
+  *                                                            ROM ~2255..2333 */
++/* PORT: texture places go to 16 bits through (int): cy starts far below nought,
++ * where the PS2 keeps the low 14 bits and ARM's float to unsigned gives 0 for every row. */
+ static void SubDither4(float alp, float spd, int alpmx, int colmx)
+ {
+     static float old_cam_i[4];                              /* data 2fd550 */
+@@ -2700,26 +2702,26 @@ static void SubDither4(float alp, float spd, int alpmx, int colmx)
+        MioPan_Rand() or every later draw from that stream moves. */
+     MioPan_RendererFilmGrainBegin(alpmx, colmx);
+ 
+-    ds.u1 = (u_short)(u_int)(cx * 16.0f);
+-    ds.v1 = (u_short)(u_int)(cy * 16.0f);
+-    ds.u2 = (u_short)(u_int)((cx + uspan) * 16.0f);
+-    ds.v2 = (u_short)(u_int)((cy + vspan) * 16.0f);
++    ds.u1 = (u_short)(int)(cx * 16.0f);
++    ds.v1 = (u_short)((int)(cy * 16.0f) & 0x3fff);
++    ds.u2 = (u_short)(int)((cx + uspan) * 16.0f);
++    ds.v2 = (u_short)((int)((cy + vspan) * 16.0f) & 0x3fff);
+     fa = sinf((cnf * 3.1415925f) / 180.0f) * alp + alp;
+     ds.alp = (u_char)(u_int)fa;
+     DispSprD2(&ds);
+ 
+-    ds.u1 = (u_short)(u_int)((cx + 64.0f) * 16.0f);
+-    ds.v1 = (u_short)(u_int)(cy * 16.0f);
+-    ds.u2 = (u_short)(u_int)((cx + 64.0f + uspan) * 16.0f);
+-    ds.v2 = (u_short)(u_int)((cy + vspan) * 16.0f);
++    ds.u1 = (u_short)(int)((cx + 64.0f) * 16.0f);
++    ds.v1 = (u_short)((int)(cy * 16.0f) & 0x3fff);
++    ds.u2 = (u_short)(int)((cx + 64.0f + uspan) * 16.0f);
++    ds.v2 = (u_short)((int)((cy + vspan) * 16.0f) & 0x3fff);
+     fa = sinf(((cnf + 120.0f) * 3.1415925f) / 180.0f) * alp + alp;
+     ds.alp = (u_char)(u_int)fa;
+     DispSprD2(&ds);
+ 
+-    ds.u1 = (u_short)(u_int)(cx * 16.0f);
+-    ds.v1 = (u_short)(u_int)((cy + 64.0f) * 16.0f);
+-    ds.u2 = (u_short)(u_int)((cx + uspan) * 16.0f);
+-    ds.v2 = (u_short)(u_int)((cy + 64.0f + vspan) * 16.0f);
++    ds.u1 = (u_short)(int)(cx * 16.0f);
++    ds.v1 = (u_short)((int)((cy + 64.0f) * 16.0f) & 0x3fff);
++    ds.u2 = (u_short)(int)((cx + uspan) * 16.0f);
++    ds.v2 = (u_short)((int)((cy + 64.0f + vspan) * 16.0f) & 0x3fff);
+     fa = sinf(((cnf + 240.0f) * 3.1415925f) / 180.0f) * alp + alp;
+     ds.alp = (u_char)(u_int)fa;
+     DispSprD2(&ds);
+@@ -2749,8 +2751,8 @@ void SubFadeFrame(u_char alp, u_int pri)
+     CopySprDToSpr2(&ds, &sd);
+     ds.u1 = 0;
+     ds.v1 = 0;
+-    ds.u2 = (u_short)(u_int)((float)effdat[0x4a].w * 16.0f);
+-    ds.v2 = (u_short)(u_int)((float)effdat[0x4a].h * 16.0f);
++    ds.u2 = (u_short)(int)((float)effdat[0x4a].w * 16.0f);
++    ds.v2 = (u_short)(int)((float)effdat[0x4a].h * 16.0f);
+     ds.tex0 = effdat[0x4a].tex0;
+     ds.alp = alp;
+     DispSprD2(&ds);
+@@ -3068,6 +3070,13 @@ void ScreenSaverDraw(void)                                  /* ROM ~2770..2812 *
+ /* Moved here from effect.c: effect_scr.o's own last export (0x165108).  The
+  * option screen's brightness slider, applied as a whole-frame add or
+  * subtract every frame.                                      ROM 2821..2838 */
++#ifdef __3DS__
++#ifdef __cplusplus
++extern "C"
++#endif
++void PortBrightenScene(void); /* port/main_3ds.cpp */
++#endif
++
+ void BrightnessAdjustmentFilterDraw(void)
+ {
+     DISP_SQAR DispSqar;
+@@ -3090,5 +3099,8 @@ void BrightnessAdjustmentFilterDraw(void)
+         DispSqar.alpha = (u_char)(BrightnessFilterAlpha * 2 - 1);
+         DispSqar.alphar = 0x49;
+     }
++#ifdef __3DS__
++    PortBrightenScene(); /* 3DS: before the slider's own filter */
++#endif
+     DispSqrD(&DispSqar);
+ }
+diff --git a/zero_rom/zero2np/src/graphics/graph3d/gra3dBoundingBox.c b/zero_rom/zero2np/src/graphics/graph3d/gra3dBoundingBox.c
+index 14dc278..3883a93 100644
+--- a/zero_rom/zero2np/src/graphics/graph3d/gra3dBoundingBox.c
++++ b/zero_rom/zero2np/src/graphics/graph3d/gra3dBoundingBox.c
+@@ -26,7 +26,7 @@
+ #include "gra3dVu0.h"           /* gra3dVu0ClipFlags (the inlined VU0 CLIP) */
+ #include "ctl/fixed_array.h"
+ #include <mathf.h>
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+ #include <arm_neon.h>
+ #endif
+ 
+@@ -48,7 +48,7 @@ void gra3dbbApplyMatrix(float (*avDest)[4], float (*avSrc)[4], float (*mat)[4])
+ 
+     CVu0Matrix::LoadMatrix(mat);
+ 
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+     {
+         const float32x4_t m0 = vld1q_f32(mat[0]), m1 = vld1q_f32(mat[1]);
+         const float32x4_t m2 = vld1q_f32(mat[2]), m3 = vld1q_f32(mat[3]);
+@@ -135,7 +135,7 @@ int gra3dbbIsInFogArea(float (*matWorldScreen)[4], G3DFOG *pFog, float (*avBBWor
+  *  caller left there -- it never reads avBBTransformed, so rather than invent a
+  *  transform the port simply skips the store.
+  * ------------------------------------------------------------------------ */
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+ /* Which sides of the clip box all corners (and) and any corner (or) are past. */
+ static inline void VitaClipSides(float (*avBB)[4], float (*mat)[4], int *all, int *any)
+ {
+@@ -186,10 +186,84 @@ int VitaBoxInView(float (*avBB)[4], float (*matLocalWorld)[4], float (*matWorldC
+ }
+ #endif
+ 
++#ifdef __3DS__
++extern "C" { int port_draw_all; } /* set for a saved picture: nothing is left out for being off the screen */
++/* Which sides of the clip box all corners and any corner are past.  A corner is
++ * the first one plus some of the three edges, so the furthest of the eight along
++ * a side takes no list of corners. */
++static void PortClipSides(const float *c, const float (*e)[3], float (*m)[4], int *all, int *any)
++{
++    float at[4], dx[4], dy[4], dz[4];
++    int out = 0, some = 0;
++    for (int i = 0; i < 4; i++)
++    {
++        at[i] = c[0] * m[0][i] + c[1] * m[1][i] + c[2] * m[2][i] + m[3][i];
++        dx[i] = e[0][0] * m[0][i] + e[0][1] * m[1][i] + e[0][2] * m[2][i];
++        dy[i] = e[1][0] * m[0][i] + e[1][1] * m[1][i] + e[1][2] * m[2][i];
++        dz[i] = e[2][0] * m[0][i] + e[2][1] * m[1][i] + e[2][2] * m[2][i];
++    }
++    for (int i = 0; i < 3; i++)
++    {
++        float d = at[i] - at[3]; /* past the far side: above nought */
++        float r = __builtin_fabsf(dx[i] - dx[3]) + __builtin_fabsf(dy[i] - dy[3]) + __builtin_fabsf(dz[i] - dz[3]);
++        out |= d - r > 0.0f;
++        some |= d + r > 0.0f;
++        d = at[i] + at[3];       /* past the near side: below nought */
++        r = __builtin_fabsf(dx[i] + dx[3]) + __builtin_fabsf(dy[i] + dy[3]) + __builtin_fabsf(dz[i] + dz[3]);
++        out |= d + r < 0.0f;
++        some |= d - r < 0.0f;
++    }
++    *all = out;
++    *any = some;
++}
++
++int VitaBoxInView(float (*bb)[4], float (*matLocalWorld)[4], float (*matWorldClipObject)[4],
++                  float (*matWorldClipPolygon)[4])
++{
++    float mat[4][4], c[3], e[3][3];
++    int   all, any;
++
++    for (int i = 0; i < 3; i++)
++    {
++        const float o = bb[0][i];
++        const float a = bb[1][i] - o, b = bb[2][i] - o, d = bb[4][i] - o;
++        const float off = bb[7][i] - (o + a + b + d);
++        if (__builtin_fabsf(off) > 0.01f * (1.0f + __builtin_fabsf(a) + __builtin_fabsf(b) + __builtin_fabsf(d)))
++        {
++            return 2; /* not a box: draw it, and with care */
++        }
++        e[0][i] = a * 0.5f;
++        e[1][i] = b * 0.5f;
++        e[2][i] = d * 0.5f;
++        c[i] = o + e[0][i] + e[1][i] + e[2][i];
++    }
++    sceVu0MulMatrix(mat, matWorldClipObject, matLocalWorld);
++    PortClipSides(c, e, mat, &all, &any);
++    if (all && port_draw_all == 0)
++    {
++        return 0;
++    }
++    sceVu0MulMatrix(mat, matWorldClipPolygon, matLocalWorld);
++    PortClipSides(c, e, mat, &all, &any);
++#ifdef BOX_VERIFY
++    {
++        extern int gra3dbbIsInViewvolume(float (*)[4], float (*)[4], float (*)[4], float (*)[4]);
++        extern void VitaLog(const char *, ...);
++        static unsigned n, bad;
++        sceVu0MulMatrix(mat, matWorldClipObject, matLocalWorld);
++        n++;
++        if (!gra3dbbIsInViewvolume(NULL, bb, mat, NULL)) bad++;
++        if (n % 20000 == 0) VitaLog("boxes: %u shown, %u of them needlessly", n, bad);
++    }
++#endif
++    return any ? 2 : 1;
++}
++#endif
++
+ int gra3dbbIsInViewvolume(float (*avBBTransformed)[4], float (*avBBWorld)[4],
+                           float (*matClip)[4], float (*matTransform)[4])
+ {
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+     /* The same test, a corner at a time in four lanes. */
+     const float32x4_t c0 = vld1q_f32(matClip[0]), c1 = vld1q_f32(matClip[1]);
+     const float32x4_t c2 = vld1q_f32(matClip[2]), c3 = vld1q_f32(matClip[3]);
+diff --git a/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c b/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c
+index 7df8664..6eba916 100644
+--- a/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c
++++ b/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c
+@@ -16,6 +16,11 @@
+  *  use, matching the convention in gra3dSGDData.c.
+  * ======================================================================== */
+ 
++#ifdef __3DS__
++extern "C" int port_skip_draw;
++void PortPackFenceLoose(void); /* miopan_graph3d.cpp */
++void VitaLog(const char *fmt, ...);
++#endif
+ #include "gra3dSGD.h"
+ #include "gra3dSGDData.h"
+ #include "gra3d.h"
+@@ -257,22 +262,41 @@ static void SetVUVNData(SGDPROCUNITHEADER *pPUHead)
+  * Only valid immediately after a SetVUVNDataPost() call. */
+ static DVECTOR *s_pPostVUVNVerts;
+ 
++#ifdef __3DS__
++DVECTOR *MioPan_Graph3dPostSlice(SGDPROCUNITHEADER *vuvn, int vertex_count); /* miopan_graph3d.cpp */
++static int IsPostSkinVertexBufferActive(void);
++#endif
++
+ static void SetVUVNDataPost(SGDPROCUNITHEADER *pPUHead)
+ {
+     MioPanProfileScope profile(MIOPAN_PROFILE_MESH_SKINNING);
+     SGDVUVNDESC      &rVUVNDesc = pPUHead->VUVNDesc;
+     SGDVUVNDATA      *pVUVNData = (SGDVUVNDATA *)&pPUHead[1];
+     _VECTORADDRESS   *raVA       = (_VECTORADDRESS *)&pPUHead[3];
++#ifdef __3DS__
++    /* No VU reads the packet here: straight to where the shapes are packed from. */
++    DVECTOR *slice = IsPostSkinVertexBufferActive()
++                         ? MioPan_Graph3dPostSlice(pPUHead, rVUVNDesc.sNumVertex) : NULL;
++    DVECTOR          *ravDest    = slice != NULL ? slice - 1 : (DVECTOR *)g3dDmaOpenPacket();
++#else
+     DVECTOR          *ravDest    = (DVECTOR *)g3dDmaOpenPacket();
++#endif
+ 
+     /* header qword pair first, then one vertex/normal pair per vertex */
++#ifdef __3DS__
++    s_pPostVUVNVerts = slice != NULL ? NULL : &ravDest[1];
++#else
+     s_pPostVUVNVerts = &ravDest[1];
++#endif
+     PHEAD            *pVI         = _GetLPHEAD();
+     SGDCOORDINATE    *pCoord0;
+     SGDCOORDINATE    *pCoord1;
+     int               i;
+ 
+     /* The original copies the complete two-qword VUVN header. */
++#ifdef __3DS__
++    if (slice == NULL)
++#endif
+     std::memcpy(&ravDest[0], pVUVNData, sizeof(*pVUVNData));
+ 
+     switch (rVUVNDesc.ucVectorType)
+@@ -354,6 +378,9 @@ static void SetVUVNDataPost(SGDPROCUNITHEADER *pPUHead)
+     }
+     }
+ 
++#ifdef __3DS__
++    if (slice == NULL)
++#endif
+     g3dDmaClosePacket(&ravDest[1 + rVUVNDesc.sNumVertex]);
+ }
+ 
+@@ -779,7 +806,9 @@ static int CheckBoundingBox(SGDPROCUNITHEADER *pPUHead)
+     SGDCOORDINATE       CoordIn;
+ 
+ #ifdef __vita__
++#ifndef __3DS__
+     if (g_vitaOpt7)
++#endif
+     {
+         /* The same tests; only the flag of the coordinate is written. */
+         pCoord = gra3dsgdGetCoordinate(rBBDesc.iCoordId);
+@@ -971,6 +1000,45 @@ static void SetCoordData(GRA3DVU1LIGHTDATA *pVu1LightData, SGDPROCUNITHEADER *pP
+ 
+ static int s_iWriteSize;   /* sdata 3f12d8 */
+ 
++#ifdef __3DS__
++/* sceVu0BlendVertex() or sceVu0BlendNormal() over a list: the same sums in the
++ * same order, but one call instead of one a vertex, and with both matrices in
++ * registers.  This processor has no NEON for VitaBlendList(). */
++template <bool kNormal>
++static void PortBlendList(float (*__restrict dst)[4], const float (*__restrict src)[4], int count,
++                          const float m0[4][4], const float m1[4][4])
++{
++    const float scale = m0[3][3];
++    for (int c = 0; c < 3; c++) /* a component a pass: eight constants, all in registers */
++    {
++        const float a0 = m0[0][c], a1 = m0[1][c], a2 = m0[2][c], a3 = m0[3][c];
++        const float b0 = m1[0][c], b1 = m1[1][c], b2 = m1[2][c], b3 = m1[3][c];
++        const float *s = src[0];
++        float       *d = dst[0] + c;
++        for (int i = 0; i < count; i++, s += 8, d += 4)
++        {
++            const float w = s[3];
++            float p = s[0] * a0 + s[1] * a1 + s[2] * a2;
++            float q = s[4] * b0 + s[5] * b1 + s[6] * b2;
++            if (kNormal)
++            {
++                *d = (p * w + q * (1.0f - w)) * scale;
++            }
++            else
++            {
++                p += a3;
++                q += b3;
++                *d = p * w + q * (1.0f - w);
++            }
++        }
++    }
++    for (int i = 0; i < count; i++)
++    {
++        dst[i][3] = 1.0f;
++    }
++}
++#endif
++
+ static void _CalcWeightedVectorBuffer(_ONELIST *aList, int iNumList, float pvDest[][4],
+                                       float pvSrc[][4], LPFUNC_CALCWEIGHTEDVECTORBUFFER pFunc)
+ {
+@@ -1001,6 +1069,34 @@ static void _CalcWeightedVectorBuffer(_ONELIST *aList, int iNumList, float pvDes
+         _CalcWeightedLocalWorldMatrix(matWork, gra3dsgdGetCoordinate(rList.sCoordId1)->matLocalWorld);
+         sceVu0LoadMatrix1(matWork);
+ 
++#ifdef __3DS__
++        if (pFunc == _CalcWeightedNormalBuffer)
++        {
++            PortBlendList<true>(pvDest, pvSrc, rList.usNumVector, matWork0, matWork);
++        }
++        else
++        {
++            PortBlendList<false>(pvDest, pvSrc, rList.usNumVector, matWork0, matWork);
++        }
++#ifdef PACK_VERIFY
++        static unsigned checked, differ;
++        for (int j = 0; j < rList.usNumVector; j++)
++        {
++            float was[4];
++            (*pFunc)(was, (float *)&pvSrc[j * 2]);
++            float worst = 0;
++            for (int c = 0; c < 4; c++) worst = fmaxf(worst, fabsf(was[c] - pvDest[j][c]));
++            differ += worst > 0.01f;
++            if (worst > 0.01f && differ < 10) VitaLog("blend differs by %f", worst);
++        }
++        checked += rList.usNumVector;
++        static unsigned said;
++        if (checked - said > 100000) { said = checked; VitaLog("blend: %u checked, %u differ", checked, differ); }
++#endif
++        pvDest += rList.usNumVector;
++        pvSrc  += rList.usNumVector * 2;
++        continue;
++#endif
+ #ifdef __vita__
+         if (g_vitaOpt7)
+         {
+@@ -1032,7 +1128,11 @@ static void CalcVertexBuffer(SGDPROCUNITHEADER *pPUHead)
+     if (pPUHead->CoordDesc.iCoordId1 != 0)
+     {
+ #ifdef __vita__
++#ifdef __3DS__
++        PortPackFenceLoose(); /* skinned shapes have copies of their own */
++#else
+         VitaMeshFence(); /* the buffer below may still be read */
++#endif
+ #endif
+         pVL = (_VERTEXLIST *)(u_int *)pVI->pWeightedList;
+         if (pVL != NULL)
+@@ -1909,6 +2009,13 @@ void SgSortPreProcess(u_int *_prim)
+ 
+ void _gra3dDrawSGD(SGDFILEHEADER *pSGDTop, SGDRENDERTYPE type, SGDCOORDINATE *pCoord, int pnum)
+ {
++#ifdef __3DS__
++    /* A step that is not shown has nothing to draw (port/main_3ds.cpp). */
++    if (port_skip_draw && (type == SRT_REALTIME || type == SRT_MAPSHADOW))
++    {
++        return;
++    }
++#endif
+ #ifdef __vita__
+     VitaMeshModelScope mesh_scope;
+ #endif
+diff --git a/zero_rom/zero2np/src/graphics/motion/mime.c b/zero_rom/zero2np/src/graphics/motion/mime.c
+index 1d58287..0a0de8b 100644
+--- a/zero_rom/zero2np/src/graphics/motion/mime.c
++++ b/zero_rom/zero2np/src/graphics/motion/mime.c
+@@ -59,7 +59,7 @@
+ 
+ #include <string.h>
+ #include "../graph3d/g3dxVu0.h"         /* g3dxVu0CopyVector */
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+ #include <arm_neon.h>
+ #endif
+ 
+@@ -757,7 +757,7 @@ void mimCalcVertex(MIME_CTRL *m_ctrl, WMIM_CTRL *wmim, u_char clear_vtx_flg)
+             vtx_ofs = pBlock[1];
+             key     = (sceVu0FVECTOR *)(pBlock + 4);
+ 
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+             for (k = 0; k < vtx_num; k++)
+             {
+                 float *d = pkt[vtx_ofs + k];
+@@ -886,6 +886,38 @@ void mimSetOriVertex(MIME_DAT *mdat)
+  *  gates the background pass -- a background morph only runs on a part no
+  *  character morph already claimed.
+  * ------------------------------------------------------------------------ */
++#ifdef __3DS__
++extern "C" int port_skip_draw; /* port/main_3ds.cpp */
++
++/* PORT: will a morph stop on this step?  It then keeps the shape it has, so
++ * that shape has to be worked out even on a step that is not drawn. */
++static int PortMorphStopsNow(ANI_CTRL *ani_ctrl)
++{
++    u_int i;
++
++    for (i = 0; i < (u_int)ani_ctrl->mim_num; i++)
++    {
++        const MIME_CTRL *c = &ani_ctrl->mim[i];
++
++        if (c->stat != MIME_STAT_PLAY || (c->flg & MIME_FLG_ACS) != 0 ||
++            c->loop != 0 || c->reso == 0)
++        {
++            continue;
++        }
++
++        const int step = (int)(c->cnt + (float)c->reso / 200.0f);
++
++        if (c->rev == 0 ? c->frame + step >= (int)mimGetFrameNum(c->mdat->dat)
++                        : c->frame - step < 0)
++        {
++            return 1;
++        }
++    }
++
++    return 0;
++}
++#endif
++
+ void mimSetVertex(ANI_CTRL *ani_ctrl)
+ {
+     MIME_CTRL *m_ctrl;
+@@ -904,6 +936,14 @@ void mimSetVertex(ANI_CTRL *ani_ctrl)
+     bg_num  = ani_ctrl->bg_num;
+     mim_num = ani_ctrl->mim_num;
+ 
++#ifdef __3DS__
++    /* PORT: a step that is not drawn has no use for a new shape, because the
++     * next drawn step builds it again from the untouched copy. */
++    const int shape = !port_skip_draw || PortMorphStopsNow(ani_ctrl);
++#else
++    const int shape = 1;
++#endif
++
+     for (i = 0; i < ani_ctrl->wmim_num; i++)
+     {
+         mimWeightCtrl(ani_ctrl, i, 1.0f);
+@@ -924,7 +964,10 @@ void mimSetVertex(ANI_CTRL *ani_ctrl)
+ 
+         if (m_ctrl->stat == MIME_STAT_PLAY)
+         {
+-            if (ani_ctrl->wmim == NULL)
++            if (!shape)
++            {
++            }
++            else if (ani_ctrl->wmim == NULL)
+             {
+                 mimCalcVertex(m_ctrl, NULL, flg[m_ctrl->parts_id]);
+             }
+@@ -963,7 +1006,10 @@ void mimSetVertex(ANI_CTRL *ani_ctrl)
+ 
+         if ((flg[m_ctrl->parts_id] == 1) && (ani_ctrl->interp_flg == 0))
+         {
+-            mimCalcVertex(m_ctrl, NULL, flg[m_ctrl->parts_id]);
++            if (shape)
++            {
++                mimCalcVertex(m_ctrl, NULL, flg[m_ctrl->parts_id]);
++            }
+ 
+             G3DASSERT(pBakDat == mdat->dat, "");
+             mimAddFrame(m_ctrl, mdat->dat);
+diff --git a/zero_rom/zero2np/src/graphics/motion/motion.c b/zero_rom/zero2np/src/graphics/motion/motion.c
+index 2f0c616..dc8307f 100644
+--- a/zero_rom/zero2np/src/graphics/motion/motion.c
++++ b/zero_rom/zero2np/src/graphics/motion/motion.c
+@@ -769,10 +769,18 @@ u_int *motInitAniCtrl(ANI_CTRL *ani_ctrl, u_int *anm_p, u_int *mdl_p, u_int *pkt
+  *  rst_addr, when given, is carved into the two decoded-pose buffers; the
+  *  return value is the first free word past them.
+  * ------------------------------------------------------------------------ */
++#ifdef __3DS__
++extern "C" void PortCheckMotPak(void *pak); /* miopan_fileload.cpp */
++#endif
++
+ u_int *motInitMotCtrlEx(MOT_CTRL *m_ctrl, u_int *mot_addr, u_int *rst_addr, int play_id)
+ {
+     u_int num;
+ 
++#ifdef __3DS__
++    PortCheckMotPak(mot_addr);
++#endif
++
+     if (play_id < 0 || play_id >= (int)*mot_addr)
+     {
+         return (u_int *)0;
+@@ -1483,6 +1491,20 @@ void motInitInterpAnime(ANI_CTRL *ani_ctrl, int flame)
+  *  Passing the swing rotation on the right instead re-mixes m0's rows rather
+  *  than swinging them, and the blend then fails to land on m1 at rate == 1.
+  * ------------------------------------------------------------------------ */
++#ifdef __3DS__
++/* out = in turned by `s` / `c` round the unit axis v: the matrix
++ * motInterpMatrix() writes out, without its rows of noughts. */
++static inline void PortTurn(float *out, const float *v, float c, float s, const float *in)
++{
++    const float k = (v[0] * in[0] + v[1] * in[1] + v[2] * in[2]) * (1.0f - c);
++    const float x = in[0], y = in[1], z = in[2];
++    out[0] = x * c + (v[1] * z - v[2] * y) * s + v[0] * k;
++    out[1] = y * c + (v[2] * x - v[0] * z) * s + v[1] * k;
++    out[2] = z * c + (v[0] * y - v[1] * x) * s + v[2] * k;
++    out[3] = in[3];
++}
++#endif
++
+ void motInterpMatrix(float (*interp)[4], float (*m0)[4], float (*m1)[4], float rate)
+ {
+     float m[4][4];
+@@ -1502,15 +1524,54 @@ void motInterpMatrix(float (*interp)[4], float (*m0)[4], float (*m1)[4], float r
+     sceVu0OuterProduct(v, m0[0], m1[0]);                            /* 1618 */
+     sceVu0Normalize(v, v);                                          /* 1619 */
+ 
++#ifdef __3DS__
++    /* PORT: m1 x m0 is -(m0 x m1): the same numbers, without the second cross
++     * product and square root. */
++    v2[0] = -v[0];
++    v2[1] = -v[1];
++    v2[2] = -v[2];
++    v2[3] = 0.0f;
++#else
+     sceVu0OuterProduct(v2, m1[0], m0[0]);                           /* 1621 */
+     sceVu0Normalize(v2, v2);                                        /* 1622 */
+-
++#endif
++
++#ifdef __3DS__
++    /* PORT: one angle, asked for once (acosf is slow here) */
++    r2 = g3dAcosf(sceVu0InnerProduct(m0[0], m1[0]));
++    r = r2 * rate;
++    r2 = r2 * (1.0f - rate);
++#else
+     r = sceVu0InnerProduct(m0[0], m1[0]);                           /* 1625 */
+     r = g3dAcosf(r) * rate;                                         /* 1626 */
+ 
+     r2 = sceVu0InnerProduct(m1[0], m0[0]);                          /* 1628 */
+     r2 = g3dAcosf(r2) * (1.0f - rate);                              /* 1629 */
++#endif
+ 
++#ifdef __3DS__
++    /* PORT: the same turns, of the vectors that are used afterwards only. */
++    {
++        float d0[4][4], d1[4];
++        const float c0 = cosf(r), s0 = sinf(r);
++        for (int i = 0; i < 4; i++)
++        {
++            PortTurn(d0[i], v, c0, s0, m0[i]);
++        }
++        PortTurn(d1, v2, cosf(r2), sinf(r2), m1[1]);
++        sceVu0Normalize(d0[1], d0[1]);
++        sceVu0Normalize(d1, d1);
++        sceVu0OuterProduct(v, d0[1], d1);
++        sceVu0Normalize(v, v);
++        r = g3dAcosf(sceVu0InnerProduct(d0[1], d1)) * rate;
++        const float c1 = cosf(r), s1 = sinf(r);
++        for (int i = 0; i < 4; i++)
++        {
++            PortTurn(interp[i], v, c1, s1, d0[i]);
++        }
++        return;
++    }
++#endif
+     cos = cosf(r);                                                  /* 1633 */
+     sin = sinf(r);                                                  /* 1634 */
+     val = 1.0f - cos;                                               /* 1635 */
+diff --git a/zero_rom/zero2np/src/ingame/enemy/enemy.c b/zero_rom/zero2np/src/ingame/enemy/enemy.c
+index b10fed0..37eb880 100644
+--- a/zero_rom/zero2np/src/ingame/enemy/enemy.c
++++ b/zero_rom/zero2np/src/ingame/enemy/enemy.c
+@@ -2124,6 +2124,10 @@ float (*FlyGetMatrix(FLY_WRK *fw))[4][4]                                /* 2267
+  * charbbGet() failing (no box at all) draws anyway.  Two passive ghosts --
+  * data numbers 2 and 0x22 -- are drawn unconditionally, because they are
+  * scripted appearances that must not be culled out of their own scene. */
++#ifdef __3DS__
++extern int PortPhotoTaking(void); /* ingame.c */
++extern "C" int PortPhotoLive(void); /* photo.c */
++#endif
+ void EnemyDrawOne(ENE_WRK *ew)                                          /* 2292 */
+ {
+     ANI_CTRL      *ani_ctrl;
+@@ -2151,6 +2155,20 @@ void EnemyDrawOne(ENE_WRK *ew)                                          /* 2292
+     if (ew->tr_rate == 0) { return; }                                   /* 2328 */
+ 
+     flg      = 0;
++    u_char tr_rate = ew->tr_rate;
++#ifdef __3DS__
++    /* PORT: passive ghosts are drawn at a seventh of full, which this small
++     * screen does not show: three times that.  In the photo, which leaves out the
++     * ripple round them, what the game gives a ghost it points out (EneAlphaCtrl). */
++    if (ew->type == 2 && plyr_wrk.cmn_wrk.mode == 6)
++    {
++        tr_rate = (u_char)(tr_rate > 42 ? (tr_rate > 128 ? tr_rate : 128) : tr_rate * 3);
++        if (PortPhotoTaking() && PortPhotoLive() && ew->tr_rate / 2 + 64 > tr_rate)
++        {
++            tr_rate = (u_char)(ew->tr_rate / 2 + 64);
++        }
++    }
++#endif
+     ani_ctrl = ew->ani_ctrl_p;                                          /* 2332 */
+     pSGDTop  = (SGDFILEHEADER *)ani_ctrl->base_p;                       /* 2334 */
+ 
+@@ -2183,18 +2201,18 @@ void EnemyDrawOne(ENE_WRK *ew)                                          /* 2292
+             SendEneVram(ani_ctrl->mdl_p, 0x2bc0);                       /* 2387 */
+         }
+ 
+-        ManmdlSetAlpha(pSGDTop, ew->tr_rate);                           /* 2390 */
++        ManmdlSetAlpha(pSGDTop, tr_rate);                               /* 2390 */
+         _gra3dDrawSGD(pSGDTop, SRT_REALTIME, nullptr, -1);              /* 2391 */
+ 
+         /* Models flagged in motCheckTrRateMdl() carry a second alpha for the
+          * sub-objects, so a ghost's clothing can fade at its own rate. */
+         if (motCheckTrRateMdl(ew->cmn_dat->mdl_no) == 0)                /* 2392 */
+         {
+-            DrawEneSubObj(ani_ctrl->mpk_p, ew->tr_rate, ew->tr_rate);   /* 2393 */
++            DrawEneSubObj(ani_ctrl->mpk_p, tr_rate, tr_rate);           /* 2393 */
+         }
+         else
+         {
+-            DrawEneSubObj(ani_ctrl->mpk_p, ew->tr_rate, ew->tr_rate_alg_sp); /* 2395 */
++            DrawEneSubObj(ani_ctrl->mpk_p, tr_rate, ew->tr_rate_alg_sp); /* 2395 */
+         }
+ 
+         gra3dLightEnablePop();                                          /* 2398 */
+diff --git a/zero_rom/zero2np/src/ingame/ingame.c b/zero_rom/zero2np/src/ingame/ingame.c
+index b4e2cf9..2a641cc 100644
+--- a/zero_rom/zero2np/src/ingame/ingame.c
++++ b/zero_rom/zero2np/src/ingame/ingame.c
+@@ -720,6 +720,17 @@ GPHASE_ENUM one_Story_Normal(GPHASE_ENUM dummy)
+         iPauseLockTimer = 10;                                           /* 913 */
+     }
+ 
++#ifdef __3DS__
++    /* PORT: why the camera or the menu did not come, for the log. */
++    if (*paddat[5] == 1 || *paddat[6] == 1)
++    {
++        extern void VitaLog(const char *, ...);
++        VitaLog("button %s: mode %d, camera %d, camera locks %d, menu locks %d, free %u KB (menu needs 2697)",
++                *paddat[5] == 1 ? "menu" : "camera", (int)plyr_wrk.cmn_wrk.mode, GetPlyrItemHaveNum(10),
++                (int)plyr_wrk.finder_lock_cnt, (int)ingame_wrk.MenuIsLocked(),
++                (unsigned)mem_utilQueryTotalFreeSize() / 1024u);
++    }
++#endif
+     ret = InFinderMode();                                               /* 918 */
+     if (u_int free_size; (((ret == 0) && (ret = ingame_wrk.MenuIsLocked(), ret == 0)) &&
+                           (*paddat[5] == 1)) &&
+@@ -1080,6 +1091,11 @@ GPHASE_ENUM one_Story_Debug_Cam(GPHASE_ENUM dummy)
+     return GPHASE_CONTINUE;                                             /* 1395 */
+ }
+ 
++#ifdef __3DS__
++/* Is a photograph being taken?  Its first steps must be drawn (port/main_3ds.cpp). */
++int PortPhotoTaking(void) { return phase_change_reqs.photo; }
++#endif
++
+ void init_Story_Pause(void)
+ {
+     PauseInit();                                                        /* 1405 */
+diff --git a/zero_rom/zero2np/src/ingame/map/MapAnim.c b/zero_rom/zero2np/src/ingame/map/MapAnim.c
+index 9fe27ea..d26f38c 100644
+--- a/zero_rom/zero2np/src/ingame/map/MapAnim.c
++++ b/zero_rom/zero2np/src/ingame/map/MapAnim.c
+@@ -73,6 +73,9 @@ static fixed_array<ANI_CTRL, MAP_ANIM_MOT_CTL_MAX>       MapAnimMotCtl;      /*
+ static fixed_array<MAPMANIM_MATRIX, MAPMANIM_MATRIX_MAX> MapManimMatrxList;  /* bss 3f7a20 */
+ static fixed_array<MAPMANIM_HEAD, MAPMANIM_HEAD_MAX>     MapManimList;       /* bss 3fc9d0 */
+ 
++#ifdef __3DS__
++extern "C" int port_skip_draw; /* port/main_3ds.cpp */
++#endif
+ static MAP_ANIM_CTL    *MapAnimGetCtlPtr(u_int *mdl_p, float (*pMat)[4][4]);
+ static MAP_ANIM_CTL    *MapAnimGetFreeCtlEx(int iFlg);
+ static MAP_ANIM_CTL    *MapAnimGetFreeCtl(void);
+@@ -627,6 +630,22 @@ static void MapAnimOne(int id, float (*mat)[4], int a_flg)
+         }
+         RotLimitChk(&rot_y);                                            /* 476 */
+ 
++#ifdef __3DS__
++        /* PORT: a tree or a door is hung once; only its motion changes. */
++        static float s_hung[MAP_ANIM_CTL_MAX][4][4], s_how[MAP_ANIM_CTL_MAX][6];
++        static u_char s_have[MAP_ANIM_CTL_MAX];
++        const float how[6] = {hp->rot[0], rot_y, hp->rot[2], hp->offset[0], hp->offset[1], hp->offset[2]};
++        const bool slot = (u_int)id < MAP_ANIM_CTL_MAX;
++        const bool hung = slot && s_have[id] && how[0] == s_how[id][0] && how[1] == s_how[id][1] &&
++                          how[2] == s_how[id][2] && how[3] == s_how[id][3] &&
++                          how[4] == s_how[id][4] && how[5] == s_how[id][5];
++        if (hung)
++        {
++            sceVu0CopyMatrix(lmat, s_hung[id]);
++        }
++        else
++        {
++#endif
+         sceVu0UnitMatrix(lmat);                                         /* 479 */
+         /* MapGeom.h 50-52: scale on the diagonal, Y and Z negated. */
+         lmat[0][0] =  MAPANIM_SCALE;
+@@ -639,6 +658,15 @@ static void MapAnimOne(int id, float (*mat)[4], int a_flg)
+ 
+         g3dxVu0CopyVector(lmat[3], hp->offset);
+         lmat[3][3] = 1.0f;                                              /* 485 */
++#ifdef __3DS__
++            if (slot)
++            {
++                sceVu0CopyMatrix(s_hung[id], lmat);
++                memcpy(s_how[id], how, sizeof(how));
++                s_have[id] = 1;
++            }
++        }
++#endif
+     }
+     else
+     {
+@@ -784,6 +812,19 @@ void MapAnimProc(void)
+         if ((MapAnimCtl[i].flg & MAPANIM_FLG_USE) != 0 &&
+             (MapAnimCtl[i].flg & MAPANIM_FLG_STOP) == 0)
+         {
++#ifdef __3DS__
++            /* PORT: a step that is not drawn only moves the cursor on.  The first
++             * and last keys, and motions that report back, are done in full. */
++            MAP_ANIM_CTL *hp = &MapAnimCtl[i];
++            if (port_skip_draw && hp->frame != 0 && (hp->flg & MAPANIM_FLG_CALLBACK) == 0 &&
++                hp->ctl != nullptr && hp->ctl->mot.dat != nullptr && GetPALMode() == 0 &&
++                (hp->frame + MAPANIM_FRAME_STEP_NTSC) / MAPANIM_FRAME_SCALE <
++                    (u_int)hp->ctl->mot.all_cnt)
++            {
++                hp->frame += MAPANIM_FRAME_STEP_NTSC;
++                continue;
++            }
++#endif
+             MapAnimOne(i, *MapAnimCtl[i].mat,
+                        MapAnimCtl[i].flg & MAPANIM_FLG_NOLOCAL);
+         }
+diff --git a/zero_rom/zero2np/src/ingame/map/MapDraw.c b/zero_rom/zero2np/src/ingame/map/MapDraw.c
+index 6307849..eede8c4 100644
+--- a/zero_rom/zero2np/src/ingame/map/MapDraw.c
++++ b/zero_rom/zero2np/src/ingame/map/MapDraw.c
+@@ -642,6 +642,7 @@ void MapDrawRoomOne(MLOAD_HEAD *hp, GRA3DLIGHTDATA *lp)
+         _gra3dDrawSGD((SGDFILEHEADER *)hp->model_addr, SRT_REALTIME, nullptr, -1);
+     }
+ 
++    /* PORT: not only shadows.  These are the walls round doorways, which cast them too. */
+     if (GetSdwSrcDrawFLG() != 0)                                        /* 554 */
+     {
+         MapDrawShadowOne(hp, lp);
+diff --git a/zero_rom/zero2np/src/ingame/map/MapObjReg.c b/zero_rom/zero2np/src/ingame/map/MapObjReg.c
+index c67e195..34fe368 100644
+--- a/zero_rom/zero2np/src/ingame/map/MapObjReg.c
++++ b/zero_rom/zero2np/src/ingame/map/MapObjReg.c
+@@ -560,6 +560,10 @@ void MapObjBornDelete(int buff_id)                                      /* 458 *
+ 
+ /* Draw callback for the multi-instance (tree) animation.  The two GS register
+  * writes bracket the draw with the alpha-test state the foliage needs. */
++#ifdef __3DS__
++extern "C" int port_skip_draw; /* port/main_3ds.cpp */
++#endif
++
+ static void MapObjCallbackTreeAnim(void)                                /* 483 */
+ {
+     SGDFILEHEADER *pSGDHead;
+@@ -578,6 +582,15 @@ static void MapObjCallbackTreeAnim(void)                                /* 483 *
+         return;
+     }
+ 
++#ifdef __3DS__
++    /* PORT: the sway itself moves on in MapManimProc().  All this does is pose
++     * the tree and draw it, which a step that is not drawn has no use for. */
++    if (port_skip_draw)
++    {
++        return;
++    }
++#endif
++
+     aGPA[0].ADDR = 0x47;                                                /* 498 */
+     aGPA[0].DATA = 0x5360b;
+     g3dSetGsRegisters(aGPA, 1, 1);
+diff --git a/zero_rom/zero2np/src/ingame/map/MapPut.c b/zero_rom/zero2np/src/ingame/map/MapPut.c
+index 87f5bd1..baacfd9 100644
+--- a/zero_rom/zero2np/src/ingame/map/MapPut.c
++++ b/zero_rom/zero2np/src/ingame/map/MapPut.c
+@@ -13,6 +13,9 @@
+  *  used as an on-disc structure.
+  * ======================================================================== */
+ 
++#ifdef __3DS__
++#include <algorithm>
++#endif
+ #include "MapPut.h"
+ #include "../../common/utility2.h"            /* PRINT_ERROR */
+ 
+@@ -460,6 +463,10 @@ static MAPPUT_OBJ *MapPutSort(void)
+     {
+         return nullptr;
+     }
++#ifdef __3DS__
++    static MAPPUT_OBJ *order[MAPPUT_MAX];
++    int sorted = 0;
++#endif
+ 
+     for (lp = MapPutSt; lp != nullptr; lp = lp->next)
+     {
+@@ -467,7 +474,9 @@ static MAPPUT_OBJ *MapPutSort(void)
+         if (MapPutDrawOK(lp) >= 0)
+         {
+             drawable++;
++#ifndef __3DS__
+             float mat_world_screen[4][4];
++#endif
+             float o_pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+             float (*mat)[4];
+ 
+@@ -480,12 +489,26 @@ static MAPPUT_OBJ *MapPutSort(void)
+                 mat = *lp->mp;
+             }
+ 
++#ifdef __3DS__
++            /* Its origin's depth is all that is used. */
++            const float (*ws)[4] = (const float (*)[4])gra3dGetCamera()->matWorldScreen;
++            o_pos[2] = ws[0][2] * mat[3][0] + ws[1][2] * mat[3][1] + ws[2][2] * mat[3][2] +
++                       ws[3][2] * mat[3][3];
++#else
+             sceVu0MulMatrix(mat_world_screen, gra3dGetCamera()->matWorldScreen, mat);
+             sceVu0ApplyMatrix(o_pos, mat_world_screen, o_pos);
++#endif
+ 
+             lp->next_draw = nullptr;
+             lp->z_num = -(o_pos[2] + lp->z_offset);
+ 
++#ifdef __3DS__
++            if (sorted < MAPPUT_MAX)
++            {
++                order[sorted++] = lp;
++                continue;
++            }
++#endif
+             MAPPUT_OBJ *wp = st;
+             MAPPUT_OBJ *bp = nullptr;
+             while (wp != nullptr)
+@@ -512,6 +535,17 @@ static MAPPUT_OBJ *MapPutSort(void)
+         }
+     }
+ 
++#ifdef __3DS__
++    /* The insertion below keeps equals in the order they came: so does this. */
++    std::stable_sort(order, order + sorted, [](const MAPPUT_OBJ *a, const MAPPUT_OBJ *b) {
++        return MapPutSortBefore(b, a) != 0;
++    });
++    for (int i = sorted - 1; i >= 0; i--)
++    {
++        order[i]->next_draw = st;
++        st = order[i];
++    }
++#endif
+     MioPan_ProfilerAddCounter(MIOPAN_PROFILER_COUNTER_MAPPUT_CANDIDATES,
+                               candidates);
+     MioPan_ProfilerAddCounter(MIOPAN_PROFILER_COUNTER_MAPPUT_DRAWABLE,
+diff --git a/zero_rom/zero2np/src/ingame/map/MapSky.c b/zero_rom/zero2np/src/ingame/map/MapSky.c
+index deb3bf1..03012d0 100644
+--- a/zero_rom/zero2np/src/ingame/map/MapSky.c
++++ b/zero_rom/zero2np/src/ingame/map/MapSky.c
+@@ -32,6 +32,9 @@
+ // Reconstructed from the Feb 6 2004 prototype (SLES_523.84), MapSky.o
+ // 0x00111d30..0x001133c7.
+ 
++#ifdef __3DS__
++extern "C" int port_skip_draw;
++#endif
+ #include "MapSky.h"
+ 
+ #include "MapFog.h"                             /* MapFogGetColor       */
+@@ -1263,6 +1266,14 @@ void MapSkyProc(void)
+     MapSkySetBg(ivec[1], (int)(MapSkyDp->scale * 255.0f), c_rot, clip); /* 952 */
+ 
+     debug_flags = MioPan_RendererGetDebugViewFlags();
++#ifdef __3DS__
++    /* A step that is not shown: move the sky on, send and draw nothing. */
++    if (port_skip_draw)
++    {
++        debug_flags |= MIOPAN_RENDERER_DEBUG_DISABLE_SKY_DOME |
++                       MIOPAN_RENDERER_DEBUG_DISABLE_SKY_HORIZON;
++    }
++#endif
+     if ((debug_flags & MIOPAN_RENDERER_DEBUG_DISABLE_SKY_DOME) != 0)
+     {
+         MapSkyAdvanceDomeFrame(&MapSkyDp->sky_stat[1]);
+diff --git a/zero_rom/zero2np/src/ingame/map/MhCtl.c b/zero_rom/zero2np/src/ingame/map/MhCtl.c
+index 0c9bf91..355ec1e 100644
+--- a/zero_rom/zero2np/src/ingame/map/MhCtl.c
++++ b/zero_rom/zero2np/src/ingame/map/MhCtl.c
+@@ -236,6 +236,11 @@ void MhCtlDrawShadow(void)
+ 
+     s_bDrewShadow = 1;
+ 
++#ifdef __3DS__
++    /* PORT: the 3DS renderer draws no shadows yet, so do not build them. */
++    return;
++#endif
++
+     int bInFinder = PlayerModeIsFinder();
+     if (bInFinder == 0)
+     {
+diff --git a/zero_rom/zero2np/src/ingame/map/RegDat.c b/zero_rom/zero2np/src/ingame/map/RegDat.c
+index f1f5d67..cc89b59 100644
+--- a/zero_rom/zero2np/src/ingame/map/RegDat.c
++++ b/zero_rom/zero2np/src/ingame/map/RegDat.c
+@@ -33,6 +33,12 @@ static fixed_array<RD_REG_HEAD, REG_DAT_BUFF_NUM> RegDatBuff;         /* bss 421
+ /* Position-lookup state.  RegDatGetBuffIDG() rebuilds the hit list on every
+  * call; RegDatNoRegList holds buffers to skip while a door transition has
+  * two rooms resident at once. */
++#ifdef __3DS__
++static unsigned int s_reg_serial = 1; /* another number when any room's data changes */
++#define REG_CHANGED() (s_reg_serial++)
++#else
++#define REG_CHANGED() ((void)0)
++#endif
+ static int RegDatNoRegNum;                                            /* sdata 3ef188 */
+ static int RegDatHitNum;                                              /* sdata 3ef18c */
+ static fixed_array<int, REG_DAT_BUFF_NUM> RegDatHitList;              /* bss 421df0 */
+@@ -71,6 +77,7 @@ static MB_OUT_HEAD *RegDatGetTopAddr(int buff_id)
+ 
+ int RegDatSetTopAddr(int buff_id, void *addr)                           /* 84 */
+ {
++    REG_CHANGED();
+     RD_REG_HEAD *hp = &RegDatBuff[buff_id];
+ 
+     if (hp == nullptr)                                                  /* 86 */
+@@ -509,6 +516,7 @@ static int RegDatGetVecNumBin(MB_OUT_HEAD *stp, int RegStID)            /* 406 *
+ /* Build the per-type index once, at registration time. */
+ static void RegDatRegistPtrList(RD_REG_HEAD *hp)                        /* 450 */
+ {
++    REG_CHANGED();
+     int i;
+ 
+     for (i = 0; i < REG_DAT_ST_TYPE_NUM; i++)                           /* 452 */
+@@ -525,6 +533,7 @@ static void RegDatRegistPtrList(RD_REG_HEAD *hp)                        /* 450 *
+  * exporter wrote.  `y` is accepted and ignored, in the ROM as here. */
+ static void RegDatAddOffset(MB_OUT_HEAD *hp, float x, float y, float z) /* 462 */
+ {
++    REG_CHANGED();
+     MB_OUT_RECT *rp;
+     int          i;
+     int          j;
+@@ -627,6 +636,7 @@ int RegDatRegist(char *mst)                                             /* 509 *
+ 
+ void RegDatInit(void)                                                   /* 555 */
+ {
++    REG_CHANGED();
+     int i;
+ 
+     memset(&RegDatBuff[0], 0, sizeof(RD_REG_HEAD) * REG_DAT_BUFF_NUM);
+@@ -682,7 +692,44 @@ MB_OUT_HEAD *RegDatGetHead(int buff_id)                                 /* 785 *
+  * it: -1 nothing, -2 every buffer hit (impossible geometry), -3 more than
+  * one hit -- for -3 the caller re-reads the full list through
+  * RegDatGetHitList()/RegDatGetHitNum(). */
+-int RegDatGetBuffIDG(int kai, const float *vPos)                        /* 793 */
++#ifdef __3DS__
++/* PORT: every event of a room asks where the same two people stand, dozens of
++ * times a step.  The answers are kept for the step, and dropped whenever a room
++ * is registered, moved, or hidden. */
++extern "C" unsigned int port_step; /* port/main_3ds.cpp */
++static int RegDatGetBuffIDGNow(int kai, const float *vPos);
++int RegDatGetBuffIDG(int kai, const float *vPos)
++{
++    struct Answer { unsigned int step, serial; int kai; float x, z; int ret, num; int list[REG_DAT_BUFF_NUM]; };
++    static Answer kept[4];
++    static unsigned int next;
++    int i;
++
++    for (i = 0; i < 4; i++)
++    {
++        const Answer &k = kept[i];
++        if (k.serial == s_reg_serial && k.step == port_step && k.kai == kai &&
++            k.x == vPos[0] && k.z == vPos[2])
++        {
++            RegDatHitNum = k.num;
++            for (int j = 0; j < k.num; j++) RegDatHitList[j] = k.list[j];
++            return k.ret;
++        }
++    }
++    Answer &n = kept[next++ & 3];
++    n.ret = RegDatGetBuffIDGNow(kai, vPos);
++    n.serial = s_reg_serial; n.step = port_step; n.kai = kai; n.x = vPos[0]; n.z = vPos[2];
++    n.num = RegDatHitNum;
++    for (int j = 0; j < n.num; j++) n.list[j] = RegDatHitList[j];
++    return n.ret;
++}
++#else
++#define RegDatGetBuffIDGNow RegDatGetBuffIDG
++#endif
++#ifdef __3DS__
++static
++#endif
++int RegDatGetBuffIDGNow(int kai, const float *vPos)                        /* 793 */
+ {
+     MB_OUT_HEAD *bp;
+     MB_OUT_RECT *mp;
+@@ -944,6 +991,7 @@ int RegDatGetHitNum(void)
+  * fixed_array the subscript asserts first, exactly as it does on target. */
+ void RegDatAddNoRegistList(int id)                                      /* 995 */
+ {
++    REG_CHANGED();
+     if (RegDatNoRegNum >= REG_DAT_BUFF_NUM)                             /* 996 */
+     {
+         PRINT_ERROR("NO_REGIST_LIST_MAX_OVER[%d]\n", id);               /* 997 */
+@@ -954,6 +1002,7 @@ void RegDatAddNoRegistList(int id)                                      /* 995 *
+ 
+ void RegDatResetNoRegistList(void)
+ {
++    REG_CHANGED();
+     RegDatNoRegNum = 0;                                                 /* 1006 */
+ }
+ 
+diff --git a/zero_rom/zero2np/src/ingame/map/hit_check_base.c b/zero_rom/zero2np/src/ingame/map/hit_check_base.c
+index f0d90b1..84d70cb 100644
+--- a/zero_rom/zero2np/src/ingame/map/hit_check_base.c
++++ b/zero_rom/zero2np/src/ingame/map/hit_check_base.c
+@@ -43,6 +43,16 @@ static int HcBaseIsNearRectangle(float (*vec)[4], float *pos, float r);
+ int HcBaseIsInTriXZ(const float *target, const float *tri0,
+                     const float *tri1, const float *tri2)
+ {                                                                       /* 34 */
++#ifdef __3DS__
++    /* Only the upright part of the three cross products is looked at. */
++    const float x0 = tri0[0] - target[0], z0 = tri0[2] - target[2];
++    const float x1 = tri1[0] - target[0], z1 = tri1[2] - target[2];
++    const float x2 = tri2[0] - target[0], z2 = tri2[2] - target[2];
++    const float c0 = z0 * x1 - x0 * z1;
++    const float c1 = z1 * x2 - x1 * z2;
++    const float c2 = z2 * x0 - x2 * z0;
++    return (c0 >= 0.0f && c1 >= 0.0f && c2 >= 0.0f) || (c0 <= 0.0f && c1 <= 0.0f && c2 <= 0.0f);
++#endif
+     float p[3][4];
+     float avTemp[3][4];
+     int i;
+@@ -464,6 +474,20 @@ static int HcBaseIsNearRectangle(float (*vec)[4], float *pos, float r)
+     float max_x, min_x, max_z, min_z;
+     int i;
+ 
++#ifdef __3DS__
++    /* The same box, one axis at a time: most walls fail on the first. */
++    for (i = 0; i < 4; i += 2)
++    {
++        const float a = vec[0][i], b = vec[1][i], c = vec[2][i], d = vec[3][i];
++        const float lo1 = a < b ? a : b, hi1 = a < b ? b : a;
++        const float lo2 = c < d ? c : d, hi2 = c < d ? d : c;
++        if (!((lo1 < lo2 ? lo1 : lo2) - r < pos[i] && pos[i] < (hi1 > hi2 ? hi1 : hi2) + r))
++        {
++            return 0;
++        }
++    }
++    return 1;
++#endif
+     max_x = vec[0][0];                                                  /* 408 */
+     min_x = vec[0][0];                                                  /* 409 */
+     max_z = vec[0][2];                                                  /* 410 */
+diff --git a/zero_rom/zero2np/src/ingame/menu/menu_map.c b/zero_rom/zero2np/src/ingame/menu/menu_map.c
+index 3dca297..d1b190a 100644
+--- a/zero_rom/zero2np/src/ingame/menu/menu_map.c
++++ b/zero_rom/zero2np/src/ingame/menu/menu_map.c
+@@ -264,7 +264,6 @@ static int  MenuMapFloorChange(int flg);
+ static int  MenuMapInCheck(int map_label);
+ static int  MenuMapRoomHitCheck(float x, float y);
+ static void MenuMapSetPosition(float *pos, float x, float y);
+-static int  MenuMapCheckHouseCondition(int room_label);
+ static void LiberateMenuMapTexMem(void **tex_addr);
+ static void MenuMapDispInit(void);
+ static void MenuMapDispStartPos(void);
+@@ -1037,7 +1036,7 @@ int MenuMapHitCheck(float *target, float *tri0, float *tri1,            /* 1016
+  * in any of them the whole house is drawn, and a room that belongs to no
+  * house listed there is always drawn.  That is what stops half a building
+  * appearing before the player has found the front door. */
+-static int MenuMapCheckHouseCondition(int room_label)                   /* 1039 */
++int MenuMapCheckHouseCondition(int room_label) /* PORT: was static */                 /* 1039 */
+ {
+     int  j;
+     int  res;
+diff --git a/zero_rom/zero2np/src/ingame/menu/menu_map.h b/zero_rom/zero2np/src/ingame/menu/menu_map.h
+index 5197367..3f8ae4e 100644
+--- a/zero_rom/zero2np/src/ingame/menu/menu_map.h
++++ b/zero_rom/zero2np/src/ingame/menu/menu_map.h
+@@ -83,4 +83,7 @@ int GetMapLabelFromAreaLabel(int area_label, int floor_label);
+ /* The sheet the player is standing on, via the two accessors above. */
+ int GetPlyrMapLabel(void);              /* 0x1fcab8 */
+ 
++/* File-local in the ROM; PORT: the bottom-screen map draws by the same rule. */
++int MenuMapCheckHouseCondition(int room_label);
++
+ #endif /* _INGAME_MENU_MENU_MAP_H */
+diff --git a/zero_rom/zero2np/src/ingame/photo/n_plyr_camera.c b/zero_rom/zero2np/src/ingame/photo/n_plyr_camera.c
+index 50b87cc..9fb17d6 100644
+--- a/zero_rom/zero2np/src/ingame/photo/n_plyr_camera.c
++++ b/zero_rom/zero2np/src/ingame/photo/n_plyr_camera.c
+@@ -624,6 +624,9 @@ void CNPlyrCamera::GetFinderMovePos(float *fx, float *fy)
+     *fy = (float)(short)(int)(fp[1] - NPC_CENTER_Y);                    /* 502 */
+ }
+ 
++#ifdef __3DS__
++extern "C" int port_skip_draw; /* port/main_3ds.cpp */
++#endif
+ void CNPlyrCamera::Draw(void)
+ {
+     float fx;
+@@ -755,6 +758,9 @@ void CNPlyrCamera::Draw(void)
+     {
+         /* Out of the finder only the needle and the HP bar are drawn, and at
+          * fixed screen positions rather than against the finder centre. */
++#ifdef __3DS__
++        if (!port_skip_draw) /* PORT: nothing will be drawn with them */
++#endif
+         PK2SendVram((uintptr_t)pl_life_buf, -1, -1, 0);                 /* 477 */
+         filament.Draw(0x130, 0x1a2, 0x80, 1);                           /* 481 */
+         hp.Draw(0x15, 0x1b, 0x80);                                      /* 482 */
+diff --git a/zero_rom/zero2np/src/ingame/photo/photo.c b/zero_rom/zero2np/src/ingame/photo/photo.c
+index 713c33b..6f6f1e2 100644
+--- a/zero_rom/zero2np/src/ingame/photo/photo.c
++++ b/zero_rom/zero2np/src/ingame/photo/photo.c
+@@ -1553,6 +1553,11 @@ static void DispPhotoName(void)                                              /*
+ /* The phase's world pass.  b3DDraw is the switch photoLock3D() throws: while
+  * it is down, the photographable objects stop being re-scored, which freezes
+  * the finder's idea of what is in frame for the whole sequence. */
++#ifdef __3DS__
++extern "C" void PortBrightenScene(void); /* port/main_3ds.cpp */
++/* Is the scene still the one being photographed? (enemy.c) */
++extern "C" int PortPhotoLive(void) { return photo_wrk.b3DDraw && photo_wrk.mode < 12; }
++#endif
+ static void MoviePhaseJobPre(void)                                           /* 1463 */
+ {
+     movie_projecterWork();                                                   /* 1464 */
+@@ -1565,6 +1570,12 @@ static void MoviePhaseJobPre(void)                                           /*
+     MapFogProc(GetPlyrAreaNo(), plyr_wrk.cmn_wrk.floor,
+                plyr_wrk.cmn_wrk.mbox.pos);                                   /* 1470 */
+     gra3dDraw();                                                             /* 1471 */
++#ifdef __3DS__
++    if (photo_wrk.b3DDraw)
++    {
++        PortBrightenScene(); /* as in play: the picture is taken from this */
++    }
++#endif
+     movie_projecterDraw();                                                   /* 1472 */
+ }
+ 
+diff --git a/zero_rom/zero2np/src/ingame/photo/photo_make.c b/zero_rom/zero2np/src/ingame/photo/photo_make.c
+index 3a78c3f..a1f55e9 100644
+--- a/zero_rom/zero2np/src/ingame/photo/photo_make.c
++++ b/zero_rom/zero2np/src/ingame/photo/photo_make.c
+@@ -698,6 +698,10 @@ void SlideDecodeHeader(u_char *base, u_char *addrs)                 /* 576 */
+  *    two full-screen passes that read that depth wedge back so the tint stops
+  *    at the edge of the picture.
+  * ======================================================================== */
++#ifdef __3DS__
++extern "C" void PortPhotoCovered(void); /* renderer_3ds.cpp */
++extern "C" float PortPhotoScale(void); /* port/main_3ds.cpp */
++#endif
+ void DispPhotoFrame1(int fl, float x, float y, int iPercent)        /* 585 */
+ {
+     static int    cnt;                                      /* sdata 3f38d0 */
+@@ -719,6 +723,11 @@ void DispPhotoFrame1(int fl, float x, float y, int iPercent)        /* 585 */
+     }
+ 
+     rgb = iPercent * 191 / 100 + 64;                                /* 603 */
++#ifdef __3DS__
++    /* PORT: 255 is twice as bright, on a picture our brightness setting has lifted
++     * already.  Both together left it pale, and a faint ghost could not be seen. */
++    rgb = (int)((float)rgb * PortPhotoScale());
++#endif
+ 
+     if (fl == 3)                                                    /* 606 */
+     {
+@@ -843,6 +852,39 @@ void DispPhotoFrame1(int fl, float x, float y, int iPercent)        /* 585 */
+             }
+         }
+ 
++#ifdef __3DS__
++        {
++            /* PORT: the two passes below only touch what lies round the picture:
++             * the black quad's depth keeps them off it, and our 2D has no depth.
++             * The second one covers all of the first, so four strips of it do. */
++            SQAR_DAT  sq = { PHM_SCREEN_W, PHM_SCREEN_H, 0, 0, 0, 0, 0, 0, 128 };
++            DISP_SQAR dq;
++            const int l = (int)x, t = (int)y, rr = l + PHOTO_W, b = t + PHOTO_H * 2;
++            const int at[4][4] = { { 0, 0, PHM_SCREEN_W, t }, { 0, b, PHM_SCREEN_W, PHM_SCREEN_H },
++                                   { 0, t, l, b }, { rr, t, PHM_SCREEN_W, b } };
++            int       n, i;
++
++            for (n = 0; n < 4; n++)
++            {
++                CopySqrDToSqr(&dq, &sq);
++                dq.zbuf   = PHM_ZBUF_NO_WRITE;
++                dq.test   = PHM_TEST_ALWAYS;
++                dq.alphar = PHM_ALPHA_DEST;
++                dq.z      = PHM_Z(0xc0);   dq.pri = 0xc0;
++                for (i = 0; i < 4; i++)
++                {
++                    dq.r[i] = 0x30;   dq.g[i] = 0x30;   dq.b[i] = 0x30;
++                }
++                dq.alpha = 200;
++                dq.x[0] = at[n][0];   dq.x[1] = at[n][2];
++                dq.x[2] = dq.x[0];    dq.x[3] = dq.x[1];
++                dq.y[0] = at[n][1];   dq.y[1] = dq.y[0];
++                dq.y[2] = at[n][3];   dq.y[3] = dq.y[2];
++                DispSqrD(&dq);
++            }
++            PortPhotoCovered(); /* and that depth hides any effect that comes after */
++        }
++#else
+         {
+             /* First tint pass: the live world again at quarter brightness,
+              * masked to where the black quad wrote depth. */
+@@ -886,6 +928,7 @@ void DispPhotoFrame1(int fl, float x, float y, int iPercent)        /* 585 */
+             dq.alpha = 200;                                         /* 728 */
+             DispSqrD(&dq);                                          /* 729 */
+         }
++#endif
+ 
+         SubFadeFrame(0x60, 0x90);                                   /* 733 */
+     }
+diff --git a/zero_rom/zero2np/src/ingame/plyr/player.c b/zero_rom/zero2np/src/ingame/plyr/player.c
+index 0f858cf..147b5c2 100644
+--- a/zero_rom/zero2np/src/ingame/plyr/player.c
++++ b/zero_rom/zero2np/src/ingame/plyr/player.c
+@@ -5465,3 +5465,123 @@ void GetCenterPoint(float *center, float *t1, float *t2)
+     center[2] = (t1[2] + t2[2]) * 0.5f;
+     center[3] = 1.0f;
+ }
++
++#ifdef __3DS__
++/* PORT: for testing the camera anywhere (jump.txt, port/main_3ds.cpp). */
++#include "../event/prg/ev_macro.h"
++extern "C" void PortCameraKit(void)
++{
++    if (GetPlyrItemHaveNum(10) == 0)
++    {
++        ItemGet(10, 1);
++        ItemGet(1, 20);
++        ItemFilmEquip(1);
++    }
++    EvMacroReleaseLocks();
++}
++
++/* PORT: "ghost 1" in jump.txt stands the Door Woman before the camera
++ * (passive ghost 0), to test how a ghost is drawn and photographed. */
++#include <stdio.h>
++extern void VitaLog(const char *, ...);
++/* For testing: "x z" in stand.txt puts Mio there, some seconds after an event was started. */
++extern "C" void PortStandTick(void)
++{
++    static int   t;
++    static float at[2];
++    if (++t < 700 || t > 760) return;
++    if (t == 700)
++    {
++        FILE *f = fopen("sdmc:/fatalframe2/stand.txt", "r");
++        if (f != nullptr) { fscanf(f, "%f %f", &at[0], &at[1]); fclose(f); }
++    }
++    if (at[0] == 0.0f) return;
++    plyr_wrk.cmn_wrk.mbox.pos[0] = at[0];
++    plyr_wrk.cmn_wrk.mbox.pos[2] = at[1];
++    if (t == 700) VitaLog("stand: %.0f %.0f", (double)at[0], (double)at[1]);
++}
++
++extern "C" void PortGhostTick(int own_place)
++{
++    static int state, up;
++    ENE_DAT_COMMON *d = &aene_dat[0].cmn;
++    if (state == 0)
++    {
++        int no;
++        if (own_place) { state = 1; return; } /* her room brings her */
++        EneLoadReq(2, 0, &no);
++        VitaLog("ghost: loading, slot %d", no);
++        state = 1;
++        return;
++    }
++    if (state == 1 && own_place)
++    {
++        int there = 0;
++        for (int i = 0; i < ENE_WRK_MAX; i++)
++        {
++            there |= ene_wrk[i].type == 2 && ene_wrk[i].dat_no == 0 && ene_wrk[i].status == ENE_STATUS_ACT;
++        }
++        if (!there)
++        {
++            return; /* her event brings her */
++        }
++        state = 2;
++    }
++    if (state == 1)
++    {
++        up = own_place || plyr_wrk.cmn_wrk.mode == 6 ? up + 1 : 0;
++        if (up < 60)
++        {
++            return;
++        }
++        const float *v = gra3dcamGetDirection(), *q = gra3dcamGetPosition();
++        const float *p = plyr_wrk.cmn_wrk.mbox.pos;
++        if (!own_place)
++        {
++            d->px = p[0] + v[0] * 1100.0f;
++            d->py = p[1];
++            d->pz = p[2] + v[2] * 1100.0f;
++            d->dir = 1000; /* faces the player */
++        }
++        const int ok = EneActReq(2, 0);
++        VitaLog("ghost: act %d, at %.0f %.0f %.0f, camera %.0f %.0f %.0f", ok, (double)d->px, (double)d->py,
++                (double)d->pz, (double)q[0], (double)q[1], (double)q[2]);
++        state = 2;
++        return;
++    }
++    if (own_place) /* look round from one place: "x z" in place.txt, or ten steps from her */
++    {
++        static float at[2];
++        static int   t;
++        if (at[0] == 0.0f)
++        {
++            at[0] = plyr_wrk.cmn_wrk.mbox.pos[0];
++            at[1] = plyr_wrk.cmn_wrk.mbox.pos[2];
++            FILE *f = fopen("sdmc:/fatalframe2/place.txt", "r");
++            if (f != nullptr) { fscanf(f, "%f %f", &at[0], &at[1]); fclose(f); }
++        }
++        float *p = plyr_wrk.cmn_wrk.mbox.pos;
++        p[0] = at[0];
++        p[2] = at[1];
++        if (plyr_wrk.cmn_wrk.mode == 6) t++;
++        static const float turn[8] = {0, -0.15f, -0.3f, -0.45f, 0.15f, 0.3f, 0.45f, 0};
++        plyr_wrk.cmn_wrk.mbox.rot[1] = atan2f(d->px - at[0], d->pz - at[1]) + turn[t / 180 % 8];
++    }
++    static int n;
++    for (int i = 0; i < ENE_WRK_MAX; i++)
++    {
++        const ENE_WRK *ew = &ene_wrk[i];
++        if (ew->status != 0 && ew->type == 2 && n++ % 15 == 0)
++        {
++            VitaLog("ghost: status %d, seen %d (script %d, aura %d, in %d, out %d), mode %d, act %d", (int)ew->status,
++                    ew->tr_rate, ew->tr_rate_alg, ew->tr2_rate_alg, ew->tr_rate_in, ew->tr_rate_out,
++                    (int)plyr_wrk.cmn_wrk.mode, ew->act_no);
++            VitaLog("ghost: head %.0f %.0f %.0f, seen flags %x, depth %d", (double)ew->mpos.p0[0], (double)ew->mpos.p0[1],
++                    (double)ew->mpos.p0[2], (unsigned)ew->st.sta, (int)ew->ppj.result[0]);
++            VitaLog("ghost: at %.0f %.0f %.0f, Mio %.0f %.0f %.0f, far %.0f", (double)ew->mbox.pos[0], (double)ew->mbox.pos[1],
++                    (double)ew->mbox.pos[2], (double)plyr_wrk.cmn_wrk.mbox.pos[0], (double)plyr_wrk.cmn_wrk.mbox.pos[1],
++                    (double)plyr_wrk.cmn_wrk.mbox.pos[2], (double)ew->dist_p_e[0]);
++        }
++    }
++}
++#endif
+diff --git a/zero_rom/zero2np/src/main/main.c b/zero_rom/zero2np/src/main/main.c
+index 117eae3..423ce73 100644
+--- a/zero_rom/zero2np/src/main/main.c
++++ b/zero_rom/zero2np/src/main/main.c
+@@ -386,8 +386,14 @@ GPHASE_ENUM one_Boot_Init(GPHASE_ENUM dummy)
+ // Returns non-zero (and triggers the reset) once L1+L2+R1+R2+SELECT+START
+ // have been held continuously for 60 frames.  key_now[8..0xd] are the six
+ // button states.  Disabled while soft_reset_disable > 0 or sreset_ng is set.
++extern "C" int PortTitleAsked(int locked); /* PORT: the TITLE button, port/main_3ds.cpp */
+ static int CheckSoftReset(void)
+ {
++    if (PortTitleAsked(sys_wrk.sreset_ng != 0 || soft_reset_disable != 0) != 0)
++    {
++        CallSoftReset();
++        return 1;
++    }
+     if (sys_wrk.sreset_ng == 0)
+     {
+         if ((soft_reset_disable == 0) &&
+diff --git a/zero_rom/zero2np/src/miopan/gs/miopan_gs.cpp b/zero_rom/zero2np/src/miopan/gs/miopan_gs.cpp
+index c552a4e..c164112 100644
+--- a/zero_rom/zero2np/src/miopan/gs/miopan_gs.cpp
++++ b/zero_rom/zero2np/src/miopan/gs/miopan_gs.cpp
+@@ -12,7 +12,7 @@ extern int g_vitaOpt7;
+ #include <memory>
+ #include <unordered_map>
+ #include <vector>
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+ #include <arm_neon.h>
+ #endif
+ 
+@@ -1684,7 +1684,7 @@ uint64_t ContentKey(uint64_t hash, int size)
+     return hash ^ ((uint64_t)(uint32_t)size * 0x9e3779b97f4a7c15ull);
+ }
+ 
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+ /* memcmp() == 0 in NEON with preloads: most transfers repeat the last one, and
+  * the C library's loop waits for memory at every cache line. */
+ bool SameBytes(const unsigned char *a, const unsigned char *b, size_t n)
+@@ -1737,6 +1737,30 @@ bool SamePicture(const unsigned char *a, const unsigned char *b, size_t n, unsig
+ }
+ #endif
+ 
++#ifdef __3DS__
++/* The Vita's SamePicture() without its vector unit: every fourth line of 32
++ * bytes, a different set each frame. */
++static bool SamePicture(const unsigned char *a, const unsigned char *b, size_t n, unsigned phase)
++{
++    if (n < 32768 || ((uintptr_t)a & 3) != 0 || ((uintptr_t)b & 3) != 0)
++    {
++        return std::memcmp(a, b, n) == 0;
++    }
++    for (size_t at = (phase & 3u) * 32; at + 32 <= n; at += 128)
++    {
++        const uint32_t *x = (const uint32_t *)(a + at), *y = (const uint32_t *)(b + at);
++        __builtin_prefetch(a + at + 256);
++        __builtin_prefetch(b + at + 256);
++        if (((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) |
++             (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7])) != 0)
++        {
++            return false;
++        }
++    }
++    return true;
++}
++#endif
++
+ GsContent *ContentOf(const unsigned char *image, int size)
+ {
+     const auto hint = g_source_hints.find(image);
+@@ -1744,7 +1768,7 @@ GsContent *ContentOf(const unsigned char *image, int size)
+     {
+         const auto found = g_contents.find(hint->second.key);
+         if (found != g_contents.end() &&
+-#ifdef __vita__
++#if (defined(__vita__) && defined(__ARM_NEON)) || defined(__3DS__)
+             SamePicture(found->second->bytes.data(), image, (size_t)size,
+                         (unsigned)g_content_frame))
+ #else
+@@ -2153,7 +2177,11 @@ struct IdentityHash
+ uint64_t TextureIdentity(const sceGsTex0 *tex0)
+ {
+ #ifdef __vita__
++#ifdef __3DS__
++    if (1)
++#else
+     if (g_vitaOpt7)
++#endif
+     {
+         IdentityHash h;
+         h.Rect(TextureRect(tex0));
+diff --git a/zero_rom/zero2np/src/miopan/io/miopan_cdtable.cpp b/zero_rom/zero2np/src/miopan/io/miopan_cdtable.cpp
+index 475b3d9..6bce655 100644
+--- a/zero_rom/zero2np/src/miopan/io/miopan_cdtable.cpp
++++ b/zero_rom/zero2np/src/miopan/io/miopan_cdtable.cpp
+@@ -460,10 +460,10 @@ extern "C" int MioPan_CdTableReadTree(unsigned int lsn, void *buf, size_t size)
+     }
+     std::memset(static_cast<uint8_t *>(buf) + got, 0, size - got);
+ 
+-    static std::once_flag s_said;
+-    std::call_once(s_said, [&] {
++    static bool s_said;
++    if (!s_said) { s_said = true;
+         SDL_Log("[port] CD table: no IMG_BD.BIN; sectors are read from the extracted "
+                 "files (first: %s)", host.c_str());
+-    });
++    }
+     return 1;
+ }
+diff --git a/zero_rom/zero2np/src/miopan/io/miopan_fileload.cpp b/zero_rom/zero2np/src/miopan/io/miopan_fileload.cpp
+index 1119e5d..b71f134 100644
+--- a/zero_rom/zero2np/src/miopan/io/miopan_fileload.cpp
++++ b/zero_rom/zero2np/src/miopan/io/miopan_fileload.cpp
+@@ -11,6 +11,11 @@
+ #include "libcdvd.h"                 // sceCdSearchFile / sceCdReadFile / sceCdlFILE
+ #include "../../system/encodes/cmp.h" // CMP_HEADER / CMP_Init / CMP_Decode
+ 
++#ifdef __3DS__
++static void PortRecord(int sector, unsigned int request, void *target, unsigned int size);
++static void PortReadUntilWhole(int sector, void *packed, unsigned int request);
++#endif
++
+ // ──────────────────────────────────────────────────────────────────────
+ // Host read/decode primitives (formerly the HostFileLoad* family in
+ // fileload.c).  These deal only in host I/O — no game/cddat concepts.
+@@ -205,13 +210,182 @@ static int DecodeArchive(int start_sector, void *target,
+     ret = 0;
+     if (ReadArchive(start_sector, cmp_buffer, request_size) != 0)
+     {
++#ifdef __3DS__
++        PortReadUntilWhole(start_sector, cmp_buffer, request_size);
++#endif
+         ret = DecodeBuffer(cmp_buffer, target, output_size);
+     }
+ 
+     free(cmp_buffer);
++#ifdef __3DS__
++    if (ret != 0)
++    {
++        PortRecord(start_sector, request_size, target, output_size);
++    }
++#endif
+     return ret;
+ }
+ 
++#ifdef __3DS__
++/* ──────────────────────────────────────────────────────────────────────
++ * PORT DIAGNOSTIC (test 1e).  Remember where big files were unpacked and a
++ * checksum of the result, so that damage found later can be told apart from a
++ * bad unpack, and repaired from the disc. */
++void VitaLog(const char *fmt, ...); /* port/main_3ds.cpp */
++extern "C" void PortStop(const char *why);
++
++struct PortDecoded { unsigned char *target; unsigned int size, request, sum; int sector; };
++static PortDecoded port_decoded[32];
++static unsigned int port_decoded_next;
++
++static unsigned int PortSum(const void *p, unsigned int bytes)
++{
++    const unsigned int *w = (const unsigned int *)p;
++    unsigned int h = 2166136261u;
++    for (unsigned int i = 0; i < bytes / 4; i++) h = (h ^ w[i]) * 16777619u;
++    return h;
++}
++
++int PortBadBlocks(const void *file, unsigned int bytes, char *list, size_t list_size); /* port/cardcheck_3ds.cpp */
++
++/* Test 1f: every packed block says how long it unpacks to.  If one does not,
++ * the read was wrong, so read again. */
++static void PortReadUntilWhole(int sector, void *packed, unsigned int request)
++{
++    char list[96];
++    int bad = PortBadBlocks(packed, request, list, sizeof list);
++    for (int again = 1; bad != 0 && again <= 4; again++)
++    {
++        VitaLog("[card] bad read, sector %d, blocks%s", sector, bad < 0 ? " header" : list);
++        if (!ReadArchive(sector, packed, request)) break;
++        bad = PortBadBlocks(packed, request, list, sizeof list);
++        if (bad == 0) VitaLog("[card] good on try %d", again + 1);
++    }
++    if (bad != 0) VitaLog("[card] still bad after retries, sector %d", sector);
++}
++
++static void PortRecord(int sector, unsigned int request, void *target, unsigned int size)
++{
++    if (size < 0x40000u) return;
++    PortDecoded *r = &port_decoded[port_decoded_next++ % 32];
++    r->target = (unsigned char *)target;
++    r->size = size;
++    r->request = request;
++    r->sector = sector;
++    r->sum = PortSum(target, size);
++}
++
++/* A motion pack: word 0 the count, then records of a 16-byte header (word 0
++ * the length) and that many bytes, which start with "MOTN".
++ * 0 = good, 1 = a record is not a motion, 2 = walking it would run wild. */
++static int PortPakState(const unsigned char *pak, const unsigned char *end,
++                        unsigned int *entry, unsigned int *off, unsigned int *len)
++{
++    const unsigned int count = *(const unsigned int *)pak;
++    const unsigned char *e = pak + 0x10;
++    int state = 0;
++
++    *entry = 0; *off = 0; *len = count;
++    if (count == 0 || count > 4096) return 2;
++    for (unsigned int n = 0; n < count; n++)
++    {
++        const unsigned int size = (e + 0x14 <= end) ? *(const unsigned int *)e : 0xffffffffu;
++        const bool wild = e + 0x14 > end || size > (unsigned int)(end - (e + 0x10));
++        const bool odd = !wild && *(const unsigned int *)(e + 0x10) != 0x4e544f4du;
++        if (wild || (odd && state == 0))
++        {
++            *entry = n; *off = (unsigned int)(e - pak); *len = size;
++            state = wild ? 2 : 1;
++        }
++        if (wild) break;
++        e += 0x10 + size;
++    }
++    return state;
++}
++
++extern "C" void PortCheckMotPak(void *pak_p)
++{
++    unsigned char *pak = (unsigned char *)pak_p;
++    PortDecoded *r = 0;
++    for (unsigned int i = 0; i < 32 && i < port_decoded_next; i++)
++    {
++        PortDecoded *c = &port_decoded[(port_decoded_next - 1 - i) % 32];
++        if (pak >= c->target && pak < c->target + c->size) { r = c; break; }
++    }
++
++    unsigned char *end = r ? r->target + r->size : (unsigned char *)(uintptr_t)MIOPAN_PS2_RAM_END;
++    unsigned int entry, off, len;
++    const int state = PortPakState(pak, end, &entry, &off, &len);
++    if (state == 0) return;
++    if (state == 1)
++    {
++        static int odd_told;
++        if (odd_told++ < 8)
++            VitaLog("[check] note: entry %u of the pack at %x is not a motion", entry, (unsigned)(uintptr_t)pak);
++        return;
++    }
++
++    VitaLog("[check] motion data is damaged");
++    VitaLog("[check] pack %x entry %u at +%x", (unsigned)(uintptr_t)pak, entry, off);
++    VitaLog("[check] length there: %x", len);
++    if (!r) PortStop("damaged data, and no record of its file. Send log.txt.");
++
++    const unsigned int now = PortSum(r->target, r->size);
++    VitaLog("[check] file at %x, sector %d", (unsigned)(uintptr_t)r->target, r->sector);
++    VitaLog("[check] %u packed, %u unpacked", r->request, r->size);
++    VitaLog("[check] sum then %08x now %08x", r->sum, now);
++    VitaLog(r->sum == now ? "[check] so: BAD SINCE UNPACKING" : "[check] so: CHANGED AFTERWARDS");
++
++    unsigned char *packed = (unsigned char *)malloc(r->request);
++    unsigned char *fresh = (unsigned char *)malloc(r->size);
++    if (!packed || !fresh) PortStop("no memory to check the file. Send log.txt.");
++    if (!ReadArchive(r->sector, packed, r->request)) PortStop("could not read the file again. Send log.txt.");
++
++    FILE *f = fopen("sdmc:/fatalframe2/badfile.cmp", "wb");
++    const bool saved = f && fwrite(packed, 1, r->request, f) == r->request;
++    if (f) fclose(f);
++    VitaLog(saved ? "[check] saved badfile.cmp" : "[check] could not save badfile.cmp");
++
++    const CMP_HEADER *h = (const CMP_HEADER *)packed;
++    VitaLog("[check] blocks %d x %d, total %d", h->div_num, h->div_size, h->size);
++    if (!DecodeBuffer(packed, fresh, r->size)) PortStop("could not unpack it again. Send log.txt and badfile.cmp.");
++
++    const unsigned int *a = (const unsigned int *)r->target;
++    const unsigned int *b = (const unsigned int *)fresh;
++    unsigned int first = 0, last = 0, differ = 0, shown = 0;
++    for (unsigned int i = 0; i < r->size / 4; i++)
++    {
++        if (a[i] == b[i]) continue;
++        if (!differ++) first = i * 4;
++        last = i * 4;
++    }
++    VitaLog("[check] unpacked again: %u words differ", differ);
++    if (differ)
++    {
++        VitaLog("[check] from +%x to +%x", first, last);
++        for (unsigned int i = first / 4; i < r->size / 4 && shown < 16; i++)
++        {
++            if (a[i] == b[i]) continue;
++            VitaLog("[check] +%x %08x was %08x", i * 4, a[i], b[i]);
++            shown++;
++        }
++    }
++
++    const unsigned int rel = (unsigned int)(pak - r->target);
++    unsigned int e2, o2, l2;
++    if (PortPakState(fresh + rel, fresh + r->size, &e2, &o2, &l2) == 2)
++    {
++        VitaLog("[check] new copy is bad too: entry %u +%x", e2, o2);
++        PortStop("the file unpacks wrong. Send log.txt and badfile.cmp.");
++    }
++    memcpy(r->target, fresh, r->size);
++    r->sum = PortSum(r->target, r->size);
++    VitaLog("[check] put the good copy back, going on");
++    free(packed);
++    free(fresh);
++}
++#endif
++
+ // ──────────────────────────────────────────────────────────────────────
+ // The load-serve orchestration (formerly HostFileLoadReqSub, minus the RPC
+ // completion bookkeeping which stays on the reconstructed loader side).
+diff --git a/zero_rom/zero2np/src/miopan/io/miopan_input.cpp b/zero_rom/zero2np/src/miopan/io/miopan_input.cpp
+index 23a274c..81d9234 100644
+--- a/zero_rom/zero2np/src/miopan/io/miopan_input.cpp
++++ b/zero_rom/zero2np/src/miopan/io/miopan_input.cpp
+@@ -248,6 +248,11 @@ static int GyroAiming(void)
+     return (s_look_request != 0 || s_look_request_prev != 0) ? 1 : 0;
+ }
+ 
++#ifdef __3DS__
++/* Is the Camera Obscura raised?  The touch screen aims it then (port/main_3ds.cpp). */
++extern "C" int PortFinderUp(void) { return GyroAiming(); }
++#endif
++
+ // Drop motion in flight and the sample clock, keeping the calibration.  For
+ // anything that breaks the run of samples: focus lost, the gyro switched.
+ static void ClearGyroMotion(void)
+diff --git a/zero_rom/zero2np/src/miopan/io/miopan_moviestream.cpp b/zero_rom/zero2np/src/miopan/io/miopan_moviestream.cpp
+index a734f4c..3f82cc2 100644
+--- a/zero_rom/zero2np/src/miopan/io/miopan_moviestream.cpp
++++ b/zero_rom/zero2np/src/miopan/io/miopan_moviestream.cpp
+@@ -17,6 +17,9 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++extern "C" int MioPan_UndubWhere(unsigned int lsn, char *path, size_t path_size,
++                                 long long *base); /* miopan_undub.cpp */
++
+ namespace
+ {
+ MioPan_File *g_handle;
+@@ -78,6 +81,25 @@ int MioPan_MovieStreamOpen(const MioPan_MovieStreamReq *req)
+         return 0;
+     }
+ 
++    {
++        /* A Japanese cutscene, read inside that disc's own archive. */
++        char      where[1024];
++        long long base = 0;
++
++        if (MioPan_UndubWhere((unsigned int)req->start_sector, where, sizeof(where), &base) != 0)
++        {
++            g_handle = MioPan_FileOpen(where, "rb");
++            if (g_handle != nullptr)
++            {
++                g_base = base;
++                g_size = (long long)req->size;
++                g_pos  = 0;
++                printf("[movie] stream: Japanese, offset %lld, %d bytes\n", base, req->size);
++                return 1;
++            }
++        }
++    }
++
+     g_handle = OpenResolved(kArchive);
+     if (g_handle == nullptr)
+     {
+diff --git a/zero_rom/zero2np/src/miopan/io/miopan_paths.cpp b/zero_rom/zero2np/src/miopan/io/miopan_paths.cpp
+index 1bcf774..37bf89c 100644
+--- a/zero_rom/zero2np/src/miopan/io/miopan_paths.cpp
++++ b/zero_rom/zero2np/src/miopan/io/miopan_paths.cpp
+@@ -337,7 +337,11 @@ std::string ComputeUserDir()
+ 
+ #if defined(__vita__)
+     /* One folder for everything: saves, settings and the game data. */
++#ifdef __3DS__
++    char *pref = SDL_strdup("sdmc:/fatalframe2/");
++#else
+     char *pref = SDL_strdup("ux0:data/MioPan/");
++#endif
+ #else
+     char *pref = SDL_GetPrefPath("Mikompilation", "MioPan");
+ #endif
+diff --git a/zero_rom/zero2np/src/miopan/io/miopan_undub.cpp b/zero_rom/zero2np/src/miopan/io/miopan_undub.cpp
+index 53ac077..3e42109 100644
+--- a/zero_rom/zero2np/src/miopan/io/miopan_undub.cpp
++++ b/zero_rom/zero2np/src/miopan/io/miopan_undub.cpp
+@@ -118,6 +118,18 @@ std::unordered_map<int, double> g_caption_scale;
+  * copies it is in the middle of replacing. */
+ thread_local bool t_bypass = false;
+ 
++/* 3DS: a Japanese file read where it lies, inside the player's own copy of that
++ * disc's IMG_BD.BIN, rather than copied out first.  Set once, at registration. */
++struct Direct
++{
++    int64_t base = 0;
++    int64_t size = 0;           /* 0: not that way */
++};
++std::vector<Direct> g_direct;
++std::string g_direct_path;
++MioPan_File *g_direct_file = nullptr;
++std::mutex g_direct_mutex;
++
+ std::string Lower(std::string s)
+ {
+     for (char &c : s)
+@@ -269,6 +281,10 @@ void Scan()
+     {
+         const auto it = sizes.find(Lower(g_files[i].relative));
+         g_state[i].size = it != sizes.end() ? it->second : 0;
++        if (g_direct[i].size > 0)
++        {
++            g_state[i].size = g_direct[i].size;
++        }
+     }
+ }
+ 
+@@ -458,6 +474,31 @@ public:
+     }
+ };
+ 
++/* From the player's Japanese IMG_BD.BIN; zeroes past the end of the file. */
++bool ReadDirect(int i, int64_t offset, void *buf, size_t size)
++{
++    std::lock_guard<std::mutex> lock(g_direct_mutex);
++    if (g_direct_file == nullptr)
++    {
++        g_direct_file = MioPan_FileOpen(g_direct_path.c_str(), "rb");
++    }
++    return g_direct_file != nullptr &&
++           ReadPadded(g_direct_file, g_direct[i].base, g_direct[i].size, offset, buf, size);
++}
++
++bool LoadHost(const std::string &path, Bytes &out);
++
++/* The Japanese copy of a file, wherever it is. */
++bool LoadCopy(int i, Bytes &out)
++{
++    if (g_direct[i].size > 0)
++    {
++        out.resize((size_t)g_direct[i].size);
++        return ReadDirect(i, 0, out.data(), out.size());
++    }
++    return LoadHost(UserPath(g_files[i]), out);
++}
++
+ bool LoadHost(const std::string &path, Bytes &out)
+ {
+     size_t size = 0;
+@@ -509,7 +550,7 @@ void SwapLoadedSubtitles(bool japanese)
+     }
+ 
+     Bytes bytes;
+-    const bool ok = japanese ? LoadHost(UserPath(g_files[it->second]), bytes)
++    const bool ok = japanese ? LoadCopy(it->second, bytes)
+                              : RomFile(SUBTITLE_OBJ).ReadAll(bytes);
+     if (!ok || bytes.size() != (size_t)g_rom[SUBTITLE_OBJ].size)
+     {
+@@ -530,10 +571,16 @@ void Apply()
+     int subtitle_switched = -1;
+     {
+         std::lock_guard<std::mutex> lock(g_mutex);
++        /* Captions timed to voices that are no longer there would be wrong. */
++        bool voices = false;
++        for (size_t i = 0; i < g_files.size() && !voices; i++)
++        {
++            voices = g_files[i].kind == Kind::Voice && Usable((int)i);
++        }
+         for (size_t i = 0; i < g_files.size(); i++)
+         {
+             const File &f = g_files[i];
+-            const bool on = g_enabled && Usable((int)i);
++            const bool on = g_enabled && Usable((int)i) && (f.kind != Kind::Subtitle || voices);
+             CD_DAT_TBL &row = g_tbl[f.file_no];
+ 
+             if (on)
+@@ -1074,9 +1121,10 @@ bool ReadCdTable(const Bytes &elf, uint64_t img_size, std::vector<DiscRow> &rows
+         files += row.exist ? 1 : 0;
+         rows.push_back(row);
+     }
+-    SDL_Log("[port] undub: the Japanese CD table, found by %s: %zu rows, %zu files, "
+-            "%zu rows left out that do not fit IMG_BD.BIN",
+-            by_symbol ? "its symbol" : "its contents", rows.size(), files, refused);
++    SDL_Log("[port] undub: the Japanese CD table, found by %s: %u rows, %u files, "
++            "%u rows left out that do not fit IMG_BD.BIN",
++            by_symbol ? "its symbol" : "its contents", (unsigned)rows.size(), (unsigned)files,
++            (unsigned)refused);
+     return files >= kCdTableMin;
+ }
+ 
+@@ -1233,6 +1281,22 @@ public:
+         return path.empty() ? Stored() : Stored(path, 0, -1, false);
+     }
+ 
++    bool Where(const File &f, int64_t &base, int64_t &size) const
++    {
++        const int j = (size_t)f.file_no < row_of_.size() ? row_of_[f.file_no] : -1;
++        if (j < 0 || !rows_[j].exist || rows_[j].packed || rows_[j].size <= 0)
++        {
++            return false;
++        }
++        base = (int64_t)(img_offset_ + (uint64_t)rows_[j].sector * kSector);
++        size = rows_[j].size;
++        return true;
++    }
++    const std::string &Image() const
++    {
++        return image_;
++    }
++
+ private:
+     std::string Path(const std::string &relative)
+     {
+@@ -1326,6 +1390,39 @@ bool FindBoot(MioPanIso9660::Image &image, MioPanIso9660::Entry &out)
+ 
+ void SetStatus(const std::string &text);
+ 
++/* The table lined up with this game's own. */
++std::unique_ptr<JapaneseTree> Match(const std::string &path, uint64_t img_offset,
++                                    const std::string &boot, std::vector<DiscRow> jp,
++                                    std::string &why)
++{
++    std::vector<DiscRow> eu;
++    eu.reserve(g_rom.size());
++    for (const CD_DAT_TBL &row : g_rom)
++    {
++        eu.push_back(RowOf(row));
++    }
++    int same = 0;
++    std::vector<int> row_of = AlignTables(eu, jp, same);
++
++    /* The disc's own files, most of them no language at all, are what tie the
++     * two tables together.  Another game shares next to none. */
++    int jp_files = 0;
++    for (const DiscRow &row : jp)
++    {
++        jp_files += row.exist ? 1 : 0;
++    }
++    SDL_Log("[port] undub: importing from %s (%s): %d of its %d files are the "
++            "size the game's own are",
++            path.c_str(), boot.c_str(), same, jp_files);
++    if (same * 2 < jp_files)
++    {
++        why = "it does not hold that game's files";
++        return nullptr;
++    }
++    return std::make_unique<JapaneseTree>(path, img_offset, std::move(jp),
++                                          std::move(row_of));
++}
++
+ /* A Japanese disc image, or null and `why`, a line for the screen. */
+ std::unique_ptr<JapaneseTree> OpenImage(const std::string &path, std::string &why)
+ {
+@@ -1387,32 +1484,7 @@ std::unique_ptr<JapaneseTree> OpenImage(const std::string &path, std::string &wh
+         return nullptr;
+     }
+ 
+-    std::vector<DiscRow> eu;
+-    eu.reserve(g_rom.size());
+-    for (const CD_DAT_TBL &row : g_rom)
+-    {
+-        eu.push_back(RowOf(row));
+-    }
+-    int same = 0;
+-    std::vector<int> row_of = AlignTables(eu, jp, same);
+-
+-    /* The disc's own files, most of them no language at all, are what tie the
+-     * two tables together.  Another game shares next to none. */
+-    int jp_files = 0;
+-    for (const DiscRow &row : jp)
+-    {
+-        jp_files += row.exist ? 1 : 0;
+-    }
+-    SDL_Log("[port] undub: importing from %s (%s): %d of its %d files are the "
+-            "size the game's own are",
+-            path.c_str(), boot.name.c_str(), same, jp_files);
+-    if (same * 2 < jp_files)
+-    {
+-        why = kNotTheGame;
+-        return nullptr;
+-    }
+-    return std::make_unique<JapaneseTree>(image.Path(), img.offset, std::move(jp),
+-                                          std::move(row_of));
++    return Match(image.Path(), img.offset, boot.name, std::move(jp), why);
+ }
+ 
+ /* The Japanese game the player chose: a disc image, or a folder holding an
+@@ -1887,6 +1959,196 @@ void ImportThread(std::string chosen)
+     g_job.finished = true;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ *  3DS: the Japanese disc's files in the folder japan/ beside this game's --
++ *  IMG_BD.BIN and SLPS_253.03, or an .iso small enough for the card.  Which file
++ *  is which is worked out once and kept in japan/voices.tbl.
++ * ------------------------------------------------------------------------ */
++
++/* Whether two recordings of one size are the same, by a few places in them. */
++bool SoundsTheSame(const File &f, Stored &rom, Stored &jp)
++{
++    const int64_t size = g_rom[f.file_no].size;
++    uint8_t a[2048];
++    uint8_t b[2048];
++    if (jp.Size() != size)
++    {
++        return false;
++    }
++    for (int k = 1; k <= 3; k++)
++    {
++        const int64_t at = size * k / 4 / 2048 * 2048;
++        const size_t n = (size_t)std::min<int64_t>(sizeof(a), size - at);
++        if (n == 0 || !rom.Read(at, a, n) || !jp.Read(at, b, n))
++        {
++            continue;
++        }
++        if (std::memcmp(a, b, n) != 0)
++        {
++            return false;
++        }
++    }
++    return true;
++}
++
++void OpenDirect()
++{
++    const std::string dir = std::string(MioPan_PathUserDir()) + "japan";
++    std::string img;
++    std::string elf;
++    std::string iso;
++    for (const std::string &name : List(dir))
++    {
++        const std::string low = Lower(name);
++        if (low == "img_bd.bin")
++        {
++            img = Join(dir, name);
++        }
++        else if (low.compare(0, 4, "slps") == 0)
++        {
++            elf = Join(dir, name);
++        }
++        else if (EndsWith(low, ".iso"))
++        {
++            iso = Join(dir, name);
++        }
++    }
++    const std::string &path = !img.empty() ? img : iso;
++    if (path.empty())
++    {
++        return;
++    }
++    if (!img.empty() && elf.empty())
++    {
++        SDL_Log("[port] japan: IMG_BD.BIN is there, but SLPS_253.03 is not");
++        return;
++    }
++    /* Asked of the open file: a stat's size stops at 2 GB here. */
++    uint64_t img_size = 0;
++    {
++        MioPan_File *f = MioPan_FileOpen(path.c_str(), "rb");
++        if (f == nullptr)
++        {
++            SDL_Log("[port] japan: %s does not open", path.c_str());
++            return;
++        }
++        img_size = (uint64_t)MioPan_FileStreamSize(f);
++        MioPan_FileCloseHandle(f);
++    }
++
++    struct Head
++    {
++        uint32_t magic;
++        uint32_t files;
++        uint64_t size;
++    };
++    const Head want = {0x31504a46u, (uint32_t)g_files.size(), img_size};
++    const std::string kept = Join(dir, "voices.tbl");
++    const auto subtitle = g_index_of_file.find(SUBTITLE_OBJ);
++    Bytes bytes;
++    if (LoadHost(kept, bytes) &&
++        bytes.size() == sizeof(Head) + g_files.size() * sizeof(Direct) &&
++        std::memcmp(bytes.data(), &want, sizeof(want)) == 0)
++    {
++        std::memcpy((void *)g_direct.data(), bytes.data() + sizeof(Head),
++                    g_files.size() * sizeof(Direct));
++        g_direct_path = path;
++        return;
++    }
++
++    SDL_Log("[port] japan: first start with the Japanese files, looking through them "
++            "(up to a minute)...");
++    std::string why;
++    std::unique_ptr<JapaneseTree> tree;
++    if (!img.empty())
++    {
++        Bytes code;
++        std::vector<DiscRow> jp;
++        if (!LoadHost(elf, code) || !ReadCdTable(code, img_size, jp))
++        {
++            SDL_Log("[port] japan: no file table in %s", elf.c_str());
++            return;
++        }
++        code = Bytes();
++        tree = Match(img, 0, elf, std::move(jp), why);
++    }
++    else
++    {
++        tree = OpenImage(iso, why);
++    }
++    if (tree == nullptr)
++    {
++        SDL_Log("[port] japan: not used: %s", why.c_str());
++        return;
++    }
++
++    int used = 0;
++    int same = 0;
++    int missing = 0;
++    int wrong = 0;
++    for (size_t i = 0; i < g_files.size(); i++)
++    {
++        const File &f = g_files[i];
++        const bool pair = f.kind == Kind::Voice || f.kind == Kind::Bank;
++        Direct body;
++        Direct head;
++        if (f.kind == Kind::Subtitle || (pair && (!f.body || f.partner < 0)))
++        {
++            continue;
++        }
++        if (!tree->Where(f, body.base, body.size) ||
++            (pair && !tree->Where(g_files[f.partner], head.base, head.size)))
++        {
++            missing++;
++            continue;
++        }
++        {
++            Stored jp = tree->Open(f);
++            RomFile rom(f.file_no);
++            if (SoundsTheSame(f, rom, jp))
++            {
++                same++;
++                continue;
++            }
++            if (f.kind == Kind::Movie && !LooksLikePss(jp))
++            {
++                wrong++;
++                continue;
++            }
++        }
++        if (pair)
++        {
++            Stored jp = tree->Open(g_files[f.partner]);
++            if (!LooksLikeHxd(jp))
++            {
++                wrong++;
++                continue;
++            }
++            g_direct[f.partner] = head;
++        }
++        g_direct[i] = body;
++        used++;
++    }
++    g_direct_path = tree->Image();
++    SDL_Log("[port] japan: a file of %u MB; %d recordings and cutscenes differ, %d are the same, %d not on "
++            "that disc, %d not what they should be", (unsigned)(img_size >> 20), used, same, missing, wrong);
++    if (used == 0)
++    {
++        return;
++    }
++    if (subtitle != g_index_of_file.end())
++    {
++        ImportSubtitles(*tree);
++    }
++    Bytes out(sizeof(Head) + g_files.size() * sizeof(Direct));
++    std::memcpy(out.data(), &want, sizeof(want));
++    std::memcpy(out.data() + sizeof(Head), g_direct.data(), g_files.size() * sizeof(Direct));
++    if (!SDL_SaveFile(kept.c_str(), out.data(), out.size()))
++    {
++        SDL_Log("[port] japan: could not keep the result: %s", SDL_GetError());
++    }
++}
++
+ } // namespace
+ 
+ extern "C" void MioPan_UndubRegister(void *tbl, void *names, char **paths,
+@@ -1968,6 +2230,7 @@ extern "C" void MioPan_UndubRegister(void *tbl, void *names, char **paths,
+     }
+ 
+     g_state.assign(g_files.size(), State());
++    g_direct.assign(g_files.size(), Direct());
+     g_registered.store(true, std::memory_order_release);
+ 
+     if (!g_enabled_set)
+@@ -1975,6 +2238,7 @@ extern "C" void MioPan_UndubRegister(void *tbl, void *names, char **paths,
+         MioPan_ConfigLoad();
+         g_enabled = miopan_config.audio.japanese_voices != 0;
+     }
++    OpenDirect();
+     Scan();
+     Apply();
+ 
+@@ -2084,7 +2348,14 @@ extern "C" int MioPan_UndubRead(unsigned int lsn, void *buf, size_t size)
+         return 0;
+     }
+ 
+-    if (have > 0)
++    if (have > 0 && g_direct[it->second].size > 0)
++    {
++        if (ReadDirect(it->second, offset, buf, size))
++        {
++            return 1;
++        }
++    }
++    else if (have > 0)
+     {
+         MioPan_File *f = MioPan_FileOpen(UserPath(g_files[it->second]).c_str(), "rb");
+         if (f != nullptr)
+@@ -2125,9 +2396,9 @@ extern "C" int MioPan_UndubResolve(const char *bare, char *out, size_t out_size)
+     }
+     {
+         std::lock_guard<std::mutex> lock(g_mutex);
+-        if (!g_state[it->second].applied)
++        if (!g_state[it->second].applied || g_direct[it->second].size > 0)
+         {
+-            return 0;
++            return 0;           /* read by its sector */
+         }
+     }
+     const std::string path = UserPath(g_files[it->second]);
+@@ -2164,7 +2435,7 @@ extern "C" int MioPan_UndubCaptionFrame(int str_file_no, int frame)
+             Bytes eu_hxd;
+             Bytes jp_hxd;
+             if (RomFile(str_file_no - 1).ReadAll(eu_hxd) &&
+-                LoadHost(UserPath(g_files[h->second]), jp_hxd))
++                LoadCopy(h->second, jp_hxd))
+             {
+                 const double eu_s = StreamSeconds(eu_hxd, g_rom[str_file_no].size);
+                 const double jp_s = StreamSeconds(jp_hxd, size);
+@@ -2202,7 +2473,7 @@ bool StartImport(const std::string &path)
+     }
+     g_job.finished = false;
+     g_job.running = true;
+-    std::thread(ImportThread, path).detach();
++    ImportThread(path); /* 3DS: no std::thread */
+     return true;
+ }
+ 
+@@ -2315,3 +2586,21 @@ void Poll()
+ }
+ 
+ } // namespace MioPanUndub
++
++/* 3DS: the host file and place behind a sector Apply() handed out. */
++extern "C" int MioPan_UndubWhere(unsigned int lsn, char *path, size_t path_size, long long *base)
++{
++    if (lsn < kLsnBase || !g_registered.load(std::memory_order_acquire))
++    {
++        return 0;
++    }
++    const auto it = g_index_of_file.find((int)((lsn - kLsnBase) / kLsnWindow));
++    if (it == g_index_of_file.end() || g_direct[it->second].size <= 0 ||
++        g_direct_path.size() >= path_size)
++    {
++        return 0;
++    }
++    std::memcpy(path, g_direct_path.c_str(), g_direct_path.size() + 1);
++    *base = g_direct[it->second].base;
++    return 1;
++}
+diff --git a/zero_rom/zero2np/src/miopan/io/miopan_xbox_assets.cpp b/zero_rom/zero2np/src/miopan/io/miopan_xbox_assets.cpp
+index c3abc41..ab8ed7e 100644
+--- a/zero_rom/zero2np/src/miopan/io/miopan_xbox_assets.cpp
++++ b/zero_rom/zero2np/src/miopan/io/miopan_xbox_assets.cpp
+@@ -600,7 +600,7 @@ bool StartImport(const std::string &folder)
+     }
+     g_job.finished = false;
+     g_job.running = true;
+-    std::thread(ImportThread, folder).detach();
++    ImportThread(folder); /* 3DS: no std::thread */
+     return true;
+ }
+ 
+diff --git a/zero_rom/zero2np/src/miopan/miopan_config.cpp b/zero_rom/zero2np/src/miopan/miopan_config.cpp
+index 1b71ada..4fc3f3a 100644
+--- a/zero_rom/zero2np/src/miopan/miopan_config.cpp
++++ b/zero_rom/zero2np/src/miopan/miopan_config.cpp
+@@ -1065,7 +1065,9 @@ void LoadInputBindings()
+     /* Finder gyro look, on the same terms. */
+     look = MioPan_InputGetGyroLook();
+     ReadInt("input", "gyro_look", &look);
++#ifndef __3DS__ /* the bottom screen has that switch, and remembers it */
+     MioPan_InputSetGyroLook(look);
++#endif
+ 
+     sensitivity = 0.0f;
+     ReadFloat("input", "gyro_sensitivity", &sensitivity);
+@@ -2622,7 +2624,9 @@ void MioPan_ConfigApply(void)
+     MioPan_RendererSetGpuBackend(r->gpu_backend);
+     MioPan_RendererSetPauseInBackground(r->pause_in_background);
+     MioPan_RendererSetMuteInBackground(miopan_config.audio.mute_in_background);
++#ifndef __3DS__ /* the bottom screen has that switch, and remembers it */
+     MioPan_UndubSetEnabled(miopan_config.audio.japanese_voices);
++#endif
+     /* The voice engine may or may not be up yet -- the IOP boots on its own
+      * schedule -- and holds the value for its stream either way. */
+     MioPan_VoiceSetOutputVolume(volume);
+diff --git a/zero_rom/zero2np/src/miopan/miopan_memory.cpp b/zero_rom/zero2np/src/miopan/miopan_memory.cpp
+index fb217a7..5a776c7 100644
+--- a/zero_rom/zero2np/src/miopan/miopan_memory.cpp
++++ b/zero_rom/zero2np/src/miopan/miopan_memory.cpp
+@@ -51,6 +51,15 @@ void MioPan_InitPs2Memory(void)
+     // like PS2 addresses and get translated twice.
+     if (ps2_memory_initialized == 0)
+     {
++#ifdef __3DS__
++        /* PORT: the link leaves the PS2's addresses free (port/3ds_hi.ld), so
++         * the block goes exactly there.  An address then means the same thing
++         * translated or not. */
++        ps2_fallback_ram = (unsigned char *)(uintptr_t)MIOPAN_PS2_RAM_BASE;
++        memset(ps2_fallback_ram, 0, MIOPAN_PS2_RAM_SIZE);
++        printf("MioPan PS2 RAM: %u bytes at its own address\n",
++               (unsigned int)MIOPAN_PS2_RAM_SIZE);
++#else
+         unsigned char *reject[8];
+         int            rejected = 0;
+         int            i;
+@@ -104,6 +113,7 @@ void MioPan_InitPs2Memory(void)
+                    (unsigned int)MIOPAN_PS2_RAM_SIZE, (void *)ps2_fallback_ram,
+                    MIOPAN_PS2_RAM_BASE, MIOPAN_PS2_RAM_END);
+         }
++#endif
+ 
+         ps2_memory_initialized = 1;
+     }
+diff --git a/zero_rom/zero2np/src/miopan/os/miopan_thread.cpp b/zero_rom/zero2np/src/miopan/os/miopan_thread.cpp
+index e37fe69..d040231 100644
+--- a/zero_rom/zero2np/src/miopan/os/miopan_thread.cpp
++++ b/zero_rom/zero2np/src/miopan/os/miopan_thread.cpp
+@@ -133,6 +133,13 @@ int MioPan_SemaTryWait(MioPan_Sema *s)
+     {
+         return 0;
+     }
++#ifdef __3DS__
++    /* PORT: SDL's 3DS try-wait puts the thread to sleep when it finds nothing. */
++    if (SDL_GetSemaphoreValue(s->sdl) == 0)
++    {
++        return 0;
++    }
++#endif
+     return SDL_TryWaitSemaphore(s->sdl) ? 1 : 0;
+ }
+ 
+diff --git a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
+index 6798189..ba2c64d 100644
+--- a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
++++ b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
+@@ -1,8 +1,10 @@
+ #include "miopan_graph3d.h"
++#ifdef __ARM_NEON
++#include <arm_neon.h>
++#endif
+ #ifdef __vita__
+ #include "vita_lit.h"
+ #include "vita_port.h"
+-#include <arm_neon.h>
+ #include <atomic>
+ #include <psp2/kernel/threadmgr.h>
+ 
+@@ -19,6 +21,10 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
+ #include "miopan/gs/miopan_gs_c.h"
+ #include "miopan/miopan_profiler.h"
+ #include "miopan_renderer.h"
++#ifdef __3DS__
++#include "stream_3ds.h"
++#include "draw_core_3ds.h"
++#endif
+ 
+ #include <SDL3/SDL_cpuinfo.h>
+ #include <SDL3/SDL_mutex.h>
+@@ -33,6 +39,7 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
+ #include <cstdlib>
+ #include <deque>
+ #include <optional>
++#include <memory>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -1003,7 +1010,22 @@ int BuildFragmentLightState(MioPanLightState *state,
+         return 0;
+     }
+ 
+-    GRA3DVU1LIGHTSNAPSHOT vu{};
++#ifdef __3DS__
++    /* PORT: a room's pieces share their lights.  The numbers from the last piece
++     * stand while nothing wrote the light image; the alpha is read live. */
++    static MioPanLightState *seen_state;
++    static unsigned int seen_serial;
++    static int seen_key, seen_terms;
++    const int light_key = ((gra3dIsLightTypeEnable(G3DLIGHT_SPOT) != 0) ? 1 : 0) |
++                          ((gra3dIsLightTypeEnable(G3DLIGHT_POINT) != 0) ? 2 : 0) | (mode << 2);
++    if (seen_state == state && seen_serial == g_gra3dVu1ImageSerial && seen_key == light_key)
++    {
++        state->directional_diffuse[0][3] = g3dGetMaterialRef().vDiffuse[3];
++        return seen_terms;
++    }
++    seen_state = nullptr;
++#endif
++    GRA3DVU1LIGHTSNAPSHOT vu; /* the call clears it */
+     gra3dSnapshotVu1Lighting(&vu);
+ 
+     int terms;
+@@ -1031,6 +1053,14 @@ int BuildFragmentLightState(MioPanLightState *state,
+ 
+     ExpandVu1Snapshot(state, vu);
+     state->config[2] = terms;
++#ifdef __3DS__
++    /* The 3DS vertex shader takes the PS2's own three lights of each type. */
++    seen_state = state;
++    seen_serial = g_gra3dVu1ImageSerial;
++    seen_key = light_key;
++    seen_terms = terms;
++    return terms;
++#endif
+ 
+     /* Widen whichever positional types the shader is about to evaluate, past
+      * the three lanes _SelectLightByType() left in the snapshot.  Anything the
+@@ -1876,6 +1906,16 @@ void AppendRuntimePreloadedMesh(unsigned int stream,
+  *  resident unit is the streamed unit by construction; all that changes is
+  *  where its vertices live.
+  * ======================================================================== */
++#ifdef __vita__
++/* 3DS: a room unit's seed colours in the chip's bytes, kept between pictures
++ * with a mark of the numbers they were made from. */
++struct SeedColours
++{
++    uint32_t mark = 0;
++    std::vector<unsigned int> rgba8;
++};
++#endif
++
+ struct ResidentPresetUnit
+ {
+     /* The VUVN latched when this unit was decoded.  A walker that hands over
+@@ -1888,6 +1928,7 @@ struct ResidentPresetUnit
+ #ifdef __vita__
+     float bounds[6];            /* object space: min x y z, max x y z */
+     PacketNote packet;
++    std::shared_ptr<SeedColours> seed;
+ #endif
+ };
+ 
+@@ -2014,6 +2055,11 @@ inline UnitSlot &UnitSlotOf(const SGDPROCUNITHEADER *mesh)
+ }
+ #endif
+ 
++#ifdef __3DS__
++extern "C" int  PortMemoryLow(void); /* port/renderer_3ds.cpp */
++void KeepBoundTextures();
++#endif
++
+ void SweepIdleResidentModels(unsigned long long frame)
+ {
+     if (frame < s_resident_last_sweep + kResidentSweepInterval)
+@@ -2021,10 +2067,15 @@ void SweepIdleResidentModels(unsigned long long frame)
+         return;
+     }
+     s_resident_last_sweep = frame;
++#ifdef __3DS__
++    const unsigned long long idle = PortMemoryLow() ? 30u * 8u : kResidentIdleFrames;
++#else
++    const unsigned long long idle = kResidentIdleFrames;
++#endif
+ 
+     for (auto it = s_resident_models.begin(); it != s_resident_models.end();)
+     {
+-        if (frame > it->second.used_frame + kResidentIdleFrames)
++        if (frame > it->second.used_frame + idle)
+         {
+             MioPan_RendererReleaseResidentMesh(it->second.mesh);
+             it = s_resident_models.erase(it);
+@@ -2050,6 +2101,9 @@ void SweepIdleResidentModels(unsigned long long frame)
+             ++it;
+         }
+     }
++#ifdef __3DS__
++    KeepBoundTextures();
++#endif
+ }
+ 
+ /* The streamed path's normal, as EncodeMeshNormal() leaves it: unit length,
+@@ -2569,6 +2623,9 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
+     ResidentPresetModel &model = RegisterResidentPresetModel(owner, frame);
+ #ifdef __vita__
+     UnitSlot &slot = UnitSlotOf(mesh);
++#ifdef __3DS__
++    const bool g_vitaOpt7 = true; /* this one path of the Vita's seventh build */
++#endif
+     if (g_vitaOpt7 && slot.mesh == mesh && slot.generation == s_unit_generation &&
+         slot.model == &model && slot.unit->vuvn == vuvn && model.mesh != 0)
+     {
+@@ -2911,6 +2968,33 @@ Tim2Source &RegisterTim2Source(void *source, int kind)
+     return found->second;
+ }
+ 
++#ifdef __3DS__
++extern "C" void PortKeepBegin(void);
++extern "C" void PortKeep(const void *handle);
++extern "C" void PortKeepEnd(void);
++
++/* Every texture handle this file holds; the renderer may drop the others. */
++void KeepBoundTextures()
++{
++    PortKeepBegin();
++    for (const auto &m : s_resident_models)
++    {
++        for (const ResidentTextureBinding &b : m.second.textures)
++        {
++            for (const auto &t : b.textures) PortKeep(t.second);
++        }
++    }
++    for (const auto &m : s_tim2_sources)
++    {
++        for (const ResidentTextureBinding &b : m.second.textures)
++        {
++            for (const auto &t : b.textures) PortKeep(t.second);
++        }
++    }
++    PortKeepEnd();
++}
++#endif
++
+ void RetireTim2Source(const void *source)
+ {
+     const auto found = s_tim2_sources.find(source);
+@@ -3167,6 +3251,96 @@ void VerifyPacketNote(const SGDPROCUNITHEADER *mesh, const _SGDVUMESHCOLORDATA *
+ }
+ #endif
+ 
++#ifdef __vita__
++/* A resident room unit that the chip lights from its baked colours.  Those
++ * hardly ever change, so their bytes are made once and reused; every picture
++ * only checks that the numbers are still the same (the game rewrites them when
++ * it relights a model or turns monotone).  False: draw it the long way. */
++bool DrawSeedUnit(const PresetColorPass &pass, ResidentPresetUnit &unit,
++                  unsigned int resident_mesh, _SGDVUMESHCOLORDATA *color_data,
++                  int num_mesh, const SGDVUVNDESC *vuvn_desc, const sceGsTex0 *tex0,
++                  const float *local_world, const MioPanLightState *lights,
++                  const void *texture)
++{
++    struct Strip { const float *colours; int count; };
++    static Strip strips[256];
++    int      used = 0, vertex_offset = 0;
++    uint32_t mark, alpha_bits;
++    memcpy(&alpha_bits, &pass.alpha, 4);
++    auto mix = [&mark](uint32_t w) { mark = ((mark << 5 | mark >> 27) ^ w) * 0x9e3779b1u; };
++    mark = 0x811c9dc5u;
++    mix(alpha_bits);
++    mix(pass.monotone ? 1u : 0u);
++
++    for (int i = 0; i < num_mesh && used < 256; i++)
++    {
++        _SGDVUMESHCOLORDATA *unpack =
++            (_SGDVUMESHCOLORDATA *)GetNextUnpackAddr((u_int *)color_data);
++        if (unpack == nullptr)
++        {
++            break;
++        }
++        const int count = unpack->VifUnpack.NUM;
++        if (count <= 0 || vertex_offset + count > vuvn_desc->sNumVertex ||
++            vertex_offset + count > kMeshBufferVertexLimit)
++        {
++            break;
++        }
++        VECTOR3 *colors = unpack->avColor;
++        FixColors(colors, count);
++        const uint32_t *words = (const uint32_t *)colors;
++        for (int k = 0; k < count * 3; k++)
++        {
++            mix(words[k]);
++        }
++        strips[used].colours = (const float *)colors;
++        strips[used].count = count;
++        used++;
++        vertex_offset += count;
++        color_data = (_SGDVUMESHCOLORDATA *)&unpack->avColor[count];
++    }
++    if (vertex_offset <= 0 || (unsigned int)vertex_offset != unit.vertex_count)
++    {
++        return false;
++    }
++
++    if (!unit.seed)
++    {
++        unit.seed = std::make_shared<SeedColours>();
++    }
++    SeedColours &kept = *unit.seed;
++    if (kept.mark != mark || kept.rgba8.size() != unit.vertex_count)
++    {
++        kept.mark = mark;
++        kept.rgba8.resize(unit.vertex_count);
++        uint8_t *out = (uint8_t *)kept.rgba8.data();
++        const uint8_t alpha = MeshByte<510>(&pass.alpha);
++        for (int s = 0; s < used; s++)
++        {
++            const float *c = strips[s].colours;
++            for (int i = 0; i < strips[s].count; i++, c += 3, out += 4)
++            {
++                float seed[3] = {c[0], c[1], c[2]};
++                if (pass.monotone)
++                {
++                    const float average = (seed[0] + seed[1] + seed[2]) / 3.0f;
++                    seed[0] = seed[1] = seed[2] = average;
++                }
++                for (int k = 0; k < 3; k++)
++                {
++                    const float v = Ps2ColorFloat(seed[k]);
++                    out[k] = MeshByte<255>(&v);
++                }
++                out[3] = alpha;
++            }
++        }
++    }
++    return MioPan_RendererDrawResidentMeshBytes(
++               resident_mesh, unit.first_vertex, unit.vertex_count, unit.first_index,
++               unit.index_count, kept.rgba8.data(), tex0, local_world, lights, texture) != 0;
++}
++#endif
++
+ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+                                              SGDPROCUNITHEADER *vuvn,
+                                              SGDPROCUNITHEADER *mesh,
+@@ -3190,7 +3364,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+     int                   static_vertex_count;
+     int                   fragment_terms;
+     bool                  fragment_lighting;
++#ifdef __3DS__
++    static MioPanLightState fragment_lights; /* cleared when it is filled */
++#else
+     MioPanLightState fragment_lights{};
++#endif
+ 
+     if (owner == nullptr || vuvn == nullptr || mesh == nullptr ||
+         local_world == nullptr)
+@@ -3397,6 +3575,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+                          fragment_lighting ? &fragment_lights : nullptr,
+                          receiver);
+ 
++#ifdef __vita__
++    if (have_resident && color_pass.mode == PRESET_COLOR_SEED && resident.index_count != 0 &&
++        s_found_unit != nullptr && s_found_unit->first_vertex == resident.first_vertex &&
++        s_found_unit->vertex_count == resident.vertex_count &&
++        DrawSeedUnit(color_pass, *s_found_unit, resident_mesh, color_data, num_mesh, vuvn_desc,
++                     tex0, local_world, fragment_lighting ? &fragment_lights : nullptr,
++                     bound_texture))
++    {
++        return;
++    }
++#endif
++
+     {
+         /* For the colour walk only, as the kernel lights through it. */
+         std::optional<HostWorldTransform> world;
+@@ -3633,7 +3823,344 @@ static bool DrawRuntimeMeshIndexed(const sceGsTex0 *tex0,
+     return true;
+ }
+ 
+-#ifdef __vita__
++#ifdef __3DS__
++/* One moving shape to be written into the chip's memory, by the drawing core
++ * when it runs.  It reads the model where it lies: VitaMeshFence() waits for it
++ * before any of that changes (gra3dSGD.c, dmaVif1.c, and the end of each model). */
++struct PackJob
++{
++    PortStream                out;
++    const _VECTORDATA        *vector_data;
++    const SGDVUVNDATA_PRESET *vuvn_data; /* preloaded units */
++    const float              *post_positions, *post_normals;
++    const SGDVUMESHPOINTNUM  *point_num;
++    SGDVUMESHSTDATA          *st_data;
++    const float              *rgba;      /* NULL: grey and alpha for every vertex */
++    int                       strips, total, index_total;
++    uint32_t                  check;     /* PACK_VERIFY: of the game core's own copy */
++    bool                      textured;
++    uint8_t                   grey, alpha;
++};
++
++void PortPackFence(void);
++static void PackMesh(const PackJob &job)
++{
++    GfxVtx *v = job.out.v;
++    uint16_t *index_out = job.out.idx;
++    int8_t *normal_out = job.out.normals;
++    const float us = job.out.us, vs = job.out.vs;
++    SGDVUMESHSTDATA *st_data = job.st_data;
++    int offset = 0;
++    for (int i = 0; i < job.strips; i++)
++    {
++        const int count = (int)job.point_num[i].uiPointNum;
++        if (count <= 0)
++        {
++            continue;
++        }
++        SGDVUMESHST *st = job.textured && st_data != nullptr ? st_data->astData : nullptr;
++        if (job.textured)
++        {
++            FixUV(st, count);
++        }
++        for (int j = 0; j < count; j++, v++)
++        {
++            const int index = offset + j;
++            const float *p = job.vuvn_data != nullptr
++                ? job.vuvn_data->avt2[index].vVertex
++                : RuntimeVectorPosition(job.vector_data, job.post_positions, index);
++            if (p != nullptr)
++            {
++                v->x = p[0];
++                v->y = p[1];
++                v->z = p[2];
++            }
++            else
++            {
++                v->x = v->y = v->z = 0.0f;
++            }
++            v->u = (st != nullptr ? st[j].fS : 0.0f) * us;
++            v->v = 1.0f - (st != nullptr ? st[j].fT : 0.0f) * vs;
++            if (job.rgba != nullptr)
++            {
++                const float *rgb = job.rgba + (size_t)index * 4;
++                v->r = MeshByte<255>(&rgb[0]);
++                v->g = MeshByte<255>(&rgb[1]);
++                v->b = MeshByte<255>(&rgb[2]);
++                v->a = MeshByte<510>(&rgb[3]);
++            }
++            else
++            {
++                v->r = v->g = v->b = job.grey;
++                v->a = job.alpha;
++            }
++            if (normal_out != nullptr)
++            {
++                PackNormal(normal_out, job.vuvn_data != nullptr
++                    ? job.vuvn_data->avt2[index].vNormal
++                    : RuntimeVectorNormal(job.vector_data, job.post_normals, index));
++                normal_out += 4;
++            }
++        }
++        for (int j = 0; j < count - 2; j++, index_out += 3)
++        {
++            const unsigned int a = (unsigned int)(offset + j);
++            index_out[0] = (uint16_t)((j & 1) == 0 ? a : a + 1);
++            index_out[1] = (uint16_t)((j & 1) == 0 ? a + 1 : a);
++            index_out[2] = (uint16_t)(a + 2);
++        }
++        offset += count;
++        st_data = (SGDVUMESHSTDATA *)&st_data->astData[count];
++    }
++}
++
++#ifdef PACK_VERIFY
++static uint32_t PackSum(const PackJob &job)
++{
++    uint32_t h = 2166136261u;
++    auto add = [&h](const void *p, size_t n) {
++        for (const uint8_t *b = (const uint8_t *)p; n != 0; n--) h = (h ^ *b++) * 16777619u;
++    };
++    add(job.out.v, (size_t)job.total * sizeof(GfxVtx));
++    add(job.out.idx, (size_t)job.index_total * 2);
++    if (job.out.normals != nullptr) add(job.out.normals, (size_t)job.total * 4);
++    return h;
++}
++#endif
++
++/* The jobs of a frame.  The drawing core comes to one after all that was sent
++ * before it.  When the game core needs the model back sooner, it does not wait
++ * for that: it takes the jobs not begun yet and does them itself. */
++extern "C" void svcSleepThread(long long ns);
++enum { PACK_FREE, PACK_READY, PACK_TAKEN, PACK_DONE };
++struct PackSlot
++{
++    PackJob  job;
++    int      state; /* atomic */
++    bool     loose;
++};
++static PackSlot s_pack[256];
++static uint32_t s_pack_head, s_pack_first, s_pack_loose_first; /* the game core's */
++
++static void PackSlotRun(PackSlot *slot)
++{
++    int ready = PACK_READY;
++    if (!__atomic_compare_exchange_n(&slot->state, &ready, PACK_TAKEN, false, __ATOMIC_ACQ_REL,
++                                     __ATOMIC_ACQUIRE))
++    {
++        return; /* the other core has it */
++    }
++    PackMesh(slot->job);
++#ifdef PACK_VERIFY
++    static unsigned n, bad;
++    const unsigned at = __atomic_add_fetch(&n, 1u, __ATOMIC_RELAXED);
++    if (PackSum(slot->job) != slot->job.check && ++bad <= 20) VitaLog("verify: shape %u differs", at);
++    if (at % 5000 == 0) VitaLog("verify: %u shapes checked, %u differ", at, bad);
++#endif
++    __atomic_store_n(&slot->state, PACK_DONE, __ATOMIC_RELEASE);
++}
++static void RunPackMesh(void *what) { PackSlotRun(*(PackSlot **)what); }
++
++/* The drawing core, between any two other calls: jobs as soon as they are there. */
++static void PackBetween(void)
++{
++    static uint32_t next;
++    const uint32_t  head = __atomic_load_n(&s_pack_head, __ATOMIC_ACQUIRE);
++    if (head - next > 256)
++    {
++        next = head - 256;
++    }
++    for (; next != head; next++)
++    {
++        PackSlotRun(&s_pack[next & 255]);
++    }
++}
++
++static void PackFinish(uint32_t from, uint32_t to, bool loose_only)
++{
++    for (uint32_t i = from; i != to; i++)
++    {
++        PackSlot *slot = &s_pack[i & 255];
++        if (!loose_only || slot->loose)
++        {
++            PackSlotRun(slot);
++        }
++    }
++    for (uint32_t i = from; i != to; i++)
++    {
++        PackSlot *slot = &s_pack[i & 255];
++        if (loose_only && !slot->loose)
++        {
++            continue;
++        }
++        for (int looks = 0; __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != PACK_DONE; looks++)
++        {
++            if (looks > 2000)
++            {
++                svcSleepThread(20000);
++            }
++        }
++    }
++}
++
++static void SendPackJob(const PackJob &job, bool loose)
++{
++    if (s_pack_head - s_pack_first >= 250)
++    {
++        PortPackFence();
++    }
++    /* The drawing core may still have an old, finished job of this place to look at. */
++    static uint32_t marks[256];
++    const uint32_t  at = s_pack_head & 255;
++    PackSlot       *slot = &s_pack[at];
++    if (s_pack_head >= 256)
++    {
++        DrawCoreFence(marks[at]);
++    }
++    slot->job = job;
++    slot->loose = loose;
++    __atomic_store_n(&slot->state, PACK_READY, __ATOMIC_RELEASE);
++    static bool told;
++    if (!told)
++    {
++        told = true;
++        DrawCoreBetween(PackBetween);
++    }
++    __atomic_store_n(&s_pack_head, s_pack_head + 1, __ATOMIC_RELEASE);
++    *(PackSlot **)DrawCoreAlloc(RunPackMesh, sizeof(PackSlot *)) = slot;
++    DrawCoreSend(1);
++    marks[at] = DrawCoreMark();
++}
++
++void PortPackFence(void)
++{
++    PackFinish(s_pack_first, s_pack_head, false);
++    s_pack_first = s_pack_loose_first = s_pack_head;
++}
++
++/* Only for shapes that read their vertices from the model itself.  A skinned
++ * one reads a copy of its own (s_postVUVNRing), and texture coordinates that
++ * nothing rewrites: it can wait until that copy's place is needed again, or
++ * the frame ends. */
++void PortPackFenceLoose(void)
++{
++    PackFinish(s_pack_loose_first, s_pack_head, true);
++    s_pack_loose_first = s_pack_head;
++}
++#endif
++
++#ifdef __3DS__
++/* DrawRuntimeMeshIndexed() in one pass, straight into the memory the chip reads:
++ * the same strips, FixUV(), vertex order, winding and limits.  False when the
++ * draw has to go the general way. */
++static bool DrawRuntimeMeshDirect(const sceGsTex0 *tex0, const void *bound_texture,
++                                  SGDPROCUNITHEADER *vuvn, SGDPROCUNITHEADER *mesh,
++                                  int mesh_family, const float *local_world,
++                                  const MioPanLightState *fragment_lights,
++                                  const float *post_positions, const float *post_normals,
++                                  const RUNTIME_VERTEX_COLORS &colors,
++                                  const float *seed_alpha)
++{
++    if (!MioPan_RendererGetIndexedStreams())
++    {
++        return false;
++    }
++
++    const bool preloaded = mesh_family == 0x80 || mesh_family == 0x82;
++    const bool textured = (mesh->VUMeshDesc.ucMeshType & 0x02) != 0;
++    const int num_mesh = mesh->VUMeshDesc.ucNumMesh;
++    const _VECTORDATA *vector_data =
++        preloaded ? nullptr : (const _VECTORDATA *)&vuvn[3];
++    const SGDVUVNDATA_PRESET *vuvn_data =
++        preloaded ? (const SGDVUVNDATA_PRESET *)&vuvn[1] : nullptr;
++    SGDVUMESHPOINTNUM *point_num = (SGDVUMESHPOINTNUM *)&mesh[4];
++    SGDVUMESHSTREGSET *st_regset = (SGDVUMESHSTREGSET *)&point_num[num_mesh];
++    SGDVUMESHSTDATA *st_data = (SGDVUMESHSTDATA *)&st_regset->auiVifCode[3];
++
++    int total = 0, index_total = 0, strips = 0;
++    size_t emitted = 0;
++    for (; strips < num_mesh; strips++)
++    {
++        const int count = (int)point_num[strips].uiPointNum;
++        if (count <= 0)
++        {
++            continue;
++        }
++        if (total + count > vuvn->VUVNDesc.sNumVertex ||
++            (size_t)count > ((size_t)kMeshBufferVertexLimit - emitted) / 3)
++        {
++            break;
++        }
++        if (count >= 3)
++        {
++            index_total += (count - 2) * 3;
++            emitted += (size_t)(count - 2) * 3;
++        }
++        total += count;
++    }
++    if (total > 65535)
++    {
++        return false;
++    }
++    if (total == 0 || index_total == 0)
++    {
++        return true; /* nothing to draw either way */
++    }
++
++    PortStream out;
++    if (!PortStreamBegin(&out, tex0, bound_texture, total, index_total,
++                         fragment_lights != nullptr))
++    {
++        return true;
++    }
++    PackJob job{};
++    job.out = out;
++    job.vector_data = vector_data;
++    job.vuvn_data = vuvn_data;
++    job.post_positions = post_positions;
++    job.post_normals = post_normals;
++    job.point_num = point_num;
++    job.st_data = st_data;
++    job.strips = strips;
++    job.total = total;
++    job.index_total = index_total;
++    job.textured = textured;
++    /* Lit by the chip, every vertex starts black with the same opacity
++     * (BuildRuntimeVertexColors() is not asked); with no colours at all, grey. */
++    job.grey = 128;
++    job.alpha = 255;
++    if (seed_alpha != nullptr)
++    {
++        job.grey = 0;
++        job.alpha = MeshByte<510>(seed_alpha);
++    }
++    else if ((size_t)total * 4 <= colors.size())
++    {
++        job.rgba = colors.data();
++    }
++    else if (!colors.empty())
++    {
++        return false;
++    }
++    if (job.rgba != nullptr)
++    {
++        PackMesh(job); /* the colours are the next shape's too: no waiting */
++    }
++    else
++    {
++#ifdef PACK_VERIFY
++        PackMesh(job);
++        job.check = PackSum(job);
++        memset(out.v, 0x55, (size_t)total * sizeof(GfxVtx));
++#endif
++        SendPackJob(job, post_positions == nullptr);
++    }
++    PortStreamDraw(&out, local_world, fragment_lights, total, index_total);
++    return true;
++}
++#endif
++
++#if defined(__vita__) && defined(__ARM_NEON)
+ namespace
+ {
+ /* The vertices of one moving unit, to be copied into stream memory. */
+@@ -3998,7 +4525,11 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+     sceGsTex0             tex0_value;
+     const sceGsTex0      *tex0;
+     RUNTIME_VERTEX_COLORS &colors = s_mesh_decode_scratch.lighting;
++#ifdef __3DS__
++    static MioPanLightState fragment_lights; /* cleared when it is filled */
++#else
+     MioPanLightState fragment_lights{};
++#endif
+     int                   mesh_type;
+     int                   mesh_family;
+     int                   num_mesh;
+@@ -4047,7 +4578,7 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+     const MioPanLightState *fragment_lights_p =
+         fragment_lighting ? &fragment_lights : nullptr;
+ 
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+     /* Unlit debug views and white meshes stay on the CPU path. */
+     if (!fragment_lighting && !g_dbg_nolighting && !g_dbg_flatcolor && VitaLitEnabled() &&
+         MioPan_RendererGetIndexedStreams())
+@@ -4068,6 +4599,21 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+     }
+ #endif
+ 
++#ifdef __3DS__
++    if (fragment_lights_p != nullptr && !g_dbg_nolighting && !g_dbg_flatcolor &&
++        (fragment_lights.config[2] & MIOPAN_VU1_TERM_DIRECTIONAL) != 0)
++    {
++        const float alpha = Ps2AlphaFloat(fragment_lights.directional_diffuse[0][3]);
++        colors.clear();
++        if (DrawRuntimeMeshDirect(tex0, bound_texture, vuvn, mesh, mesh_family, local_world,
++                                  fragment_lights_p, post_positions, post_normals, colors,
++                                  &alpha))
++        {
++            return;
++        }
++    }
++#endif
++
+     if (mesh_family == 0x80 || mesh_family == 0x82)
+     {
+         BuildRuntimeVertexColors(
+@@ -4087,6 +4633,13 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+             fragment_lights_p);
+     }
+ 
++#ifdef __3DS__
++    if (DrawRuntimeMeshDirect(tex0, bound_texture, vuvn, mesh, mesh_family, local_world,
++                              fragment_lights_p, post_positions, post_normals, colors, nullptr))
++    {
++        return;
++    }
++#endif
+     if (DrawRuntimeMeshIndexed(tex0, bound_texture, vuvn, mesh, mesh_family,
+                                local_world, fragment_lights_p, post_positions,
+                                post_normals, colors))
+@@ -4424,6 +4977,30 @@ void MioPan_Graph3dDrawRuntimeMesh(SGDFILEHEADER *owner,
+     DrawRuntimeMesh(owner, vuvn, mesh, local_world, nullptr, nullptr);
+ }
+ 
++#ifdef __3DS__
++/* Room for a unit's bent vertices, which the draw that follows reads. */
++DVECTOR *MioPan_Graph3dPostSlice(SGDPROCUNITHEADER *vuvn, int vertex_count)
++{
++    if (vertex_count <= 0)
++    {
++        return nullptr;
++    }
++    const size_t need = (size_t)vertex_count * kPostStride;
++    s_postVUVNRing.resize(kPostRingFloats);
++    if (s_postVUVNUsed + need > kPostRingFloats)
++    {
++        VitaMeshFence();
++        s_postVUVNUsed = 0;
++    }
++    float *slice = &s_postVUVNRing[s_postVUVNUsed];
++    s_postVUVNUsed += need;
++    s_cachedPostVUVN = slice;
++    s_cachedPostVUVNCount = vertex_count;
++    s_cachedPostVUVNSource = vuvn;
++    return (DVECTOR *)slice;
++}
++#endif
++
+ void MioPan_Graph3dDrawRuntimeMeshPost(
+     SGDFILEHEADER *owner,
+     SGDPROCUNITHEADER *vuvn,
+diff --git a/zero_rom/zero2np/src/miopan/rendering/miopan_renderer.h b/zero_rom/zero2np/src/miopan/rendering/miopan_renderer.h
+index 7ba4ba8..00c5ac6 100644
+--- a/zero_rom/zero2np/src/miopan/rendering/miopan_renderer.h
++++ b/zero_rom/zero2np/src/miopan/rendering/miopan_renderer.h
+@@ -1548,6 +1548,16 @@ int MioPan_RendererDrawResidentMesh(unsigned int mesh,
+                                     const MioPanLightState *fragment_lights,
+                                     /* As for MioPan_RendererBeginMeshStream(). */
+                                     const void *texture = nullptr);
++#ifdef __vita__
++/* 3DS: the same draw, with the vertex colours already as four bytes each. */
++int MioPan_RendererDrawResidentMeshBytes(unsigned int mesh, unsigned int first_vertex,
++                                         unsigned int vertex_count,
++                                         unsigned int first_index, unsigned int index_count,
++                                         const unsigned int *rgba8, const sceGsTex0 *tex0,
++                                         const float *local_world,
++                                         const MioPanLightState *fragment_lights,
++                                         const void *texture);
++#endif
+ 
+ /* Resident meshes on or off.  Off streams every mesh the way the port always
+  * has, which is the A/B for anything that looks different.  Live: a mesh
+@@ -1636,7 +1646,11 @@ enum
+  * exactly or the cbuffer is misread. */
+ enum
+ {
++#ifdef __3DS__
++    MIOPAN_VU1_MAX_LANES = 3     /* what the shader takes; less to clear per draw */
++#else
+     MIOPAN_VU1_MAX_LANES = 16
++#endif
+ };
+ 
+ struct MioPanLightState
+diff --git a/zero_rom/zero2np/src/outgame/autoload.c b/zero_rom/zero2np/src/outgame/autoload.c
+index 6d19c7e..72bd2f0 100644
+--- a/zero_rom/zero2np/src/outgame/autoload.c
++++ b/zero_rom/zero2np/src/outgame/autoload.c
+@@ -87,6 +87,36 @@ static void AutoLoadMcEmptyError(void);
+ static void AutoLoadMcEmptyWarning(void);
+ static void AutoLoadDispMain(void);
+ 
++/* PORT (3DS test build, no picture): say which save box is up, and let the
++ * automatic presses see a yes/no box whose cursor is still on No. */
++#ifdef __cplusplus
++extern "C" {
++#endif
++int port_savebox_on_no;
++#ifdef __cplusplus
++}
++#endif
++
++static void PortSaveBoxReport(void)
++{
++    static const char *const name[] = {"looking for a save", "looking for a save", "loading", "loading",
++                                       "loaded or starting", "message, waiting for Cross",
++                                       "start with default settings? yes/no", "card message, waiting for Cross",
++                                       "card question, yes/no"};
++    static int last = -1, lines;
++    const int step = auto_load_ctrl.step;
++    const int now = step * 4096 + auto_load_ctrl.msg_id * 2 + auto_load_ctrl.csr;
++
++    port_savebox_on_no = (step == AL_DEF_START_CONF || step == AL_EMPTY_WARNING) && auto_load_ctrl.csr == 1;
++    if (now != last && step >= 0 && step <= AL_EMPTY_WARNING && lines < 60)
++    {
++        last = now;
++        lines++;
++        printf("[save box] %s (step %d, message 0x%x, cursor on %s)\n", name[step], step,
++               auto_load_ctrl.msg_id, auto_load_ctrl.csr ? "No" : "Yes");
++    }
++}
++
+ static void AutoLoadInit(void)
+ {
+     auto_load_ctrl.msg_id = 0;                                          /* 114 */
+@@ -481,12 +511,14 @@ GPHASE_ENUM one_AutoLoad_Main(GPHASE_ENUM dummy)
+ 
+     AutoLoadMain();                                                     /* 600 */
+     AutoLoadDispMain();                                                 /* 603 */
++    PortSaveBoxReport();
+ 
+     return GPHASE_CONTINUE;                                             /* 605 */
+ }
+ 
+ void end_AutoLoad_Main(void)
+ {
++    port_savebox_on_no = 0;
+     if (auto_load_data_buff != (void *)0)                               /* 608 */
+     {
+         LiberateDataMemoryArea(auto_load_data_buff);                    /* 609 */
+diff --git a/zero_rom/zero2np/src/sdk/iop_host.cpp b/zero_rom/zero2np/src/sdk/iop_host.cpp
+index e756faa..e8ee682 100644
+--- a/zero_rom/zero2np/src/sdk/iop_host.cpp
++++ b/zero_rom/zero2np/src/sdk/iop_host.cpp
+@@ -252,7 +252,10 @@ static IopTimer *FindTimer(int timer_id)
+  * BKL already given back -- so a thread cut off here is holding nothing. */
+ static void IopCheckTerminate(IopThread *th)
+ {
+-    if (th != NULL && th->terminate && th->exit_jmp != NULL)
++    /* PORT: shutting down ends the thread too.  The ROM's loops ignore the
++     * error a blocking call returns, so without this they spin and the join in
++     * MioPan_IopHostShutdown() never returns. */
++    if (th != NULL && (th->terminate || iop_shutdown) && th->exit_jmp != NULL)
+         IopThreadLeave(th);
+ }
+ 
+@@ -540,7 +543,10 @@ int MioPan_IopSleepThread(void)
+     IopThread *th = (IopThread *)SDL_GetTLS(&iop_thread_tls);
+ 
+     if (iop_shutdown)
++    {
++        IopCheckTerminate(th);
+         return -1;
++    }
+ 
+     int bkl;
+ 
+@@ -560,6 +566,19 @@ int MioPan_IopSleepThread(void)
+     return iop_shutdown ? -1 : 0;
+ }
+ 
++#ifdef __3DS__
++/* PORT: one processor, and this thread's priority is the lowest: ticks pile up
++ * faster than it gets to them, and it then never blocks.  Drop the stale ones. */
++extern "C" void MioPan_IopForgetWakeups(void)
++{
++    IopThread *th = (IopThread *)SDL_GetTLS(&iop_thread_tls);
++    if (th != NULL && th->wake != NULL)
++        while (SDL_TryWaitSemaphore(th->wake))
++        {
++        }
++}
++#endif
++
+ int MioPan_IopWakeupThread(int thid)
+ {
+     IopThread *th = FindThread(thid);
+@@ -574,7 +593,10 @@ int MioPan_IopWakeupThread(int thid)
+ int MioPan_IopDelayThread(int usec)
+ {
+     if (iop_shutdown)
++    {
++        IopCheckTerminate((IopThread *)SDL_GetTLS(&iop_thread_tls));
+         return -1;
++    }
+ 
+     /* The ROM's retry loops -- StreamReleaseSub()'s stop-block wait above all
+      * -- are built on this, and they are waiting for something another IOP
+@@ -666,7 +688,10 @@ int MioPan_IopWaitSema(int semid)
+         return -1;
+ 
+     if (iop_shutdown)
++    {
++        IopCheckTerminate((IopThread *)SDL_GetTLS(&iop_thread_tls));
+         return -1;
++    }
+ 
+     IopThread *th = (IopThread *)SDL_GetTLS(&iop_thread_tls);
+ 
+@@ -685,8 +710,19 @@ int MioPan_IopWaitSema(int semid)
+     }
+     else
+     {
++#ifdef __3DS__
++        /* PORT: SDL's 3DS timed wait wakes 10,000 times a second for as long as it
++         * waits.  Keep that for the first 2 ms (handshakes during loading), then
++         * wake 1,000 times a second. */
++        int polls = 0;
++        while (!SDL_TryWaitSemaphore(s->sem))
++        {
++            SDL_DelayNS(polls < 20 ? 100000 : 1000000);
++            polls++;
++#else
+         while (!SDL_WaitSemaphoreTimeout(s->sem, IOP_TERMINATE_POLL_MS))
+         {
++#endif
+             if (iop_shutdown)
+                 break;
+ 
+@@ -694,6 +730,9 @@ int MioPan_IopWaitSema(int semid)
+         }
+     }
+ 
++    if (iop_shutdown)
++        IopCheckTerminate(th);
++
+     MioPan_IopBklResume(bkl);
+ 
+     return iop_shutdown ? -1 : semid;
+diff --git a/zero_rom/zero2np/src/sdk/iop_libsd.cpp b/zero_rom/zero2np/src/sdk/iop_libsd.cpp
+index 1ab3f93..e6cd4e0 100644
+--- a/zero_rom/zero2np/src/sdk/iop_libsd.cpp
++++ b/zero_rom/zero2np/src/sdk/iop_libsd.cpp
+@@ -56,6 +56,11 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifdef __3DS__
++/* movie_vita.cpp: one program, so the linker cannot put its hooks in between. */
++extern "C" void PortMovieSoundStarts(int core, unsigned size, unsigned start_off);
++extern "C" void PortMovieSoundStops(void);
++#endif
+ 
+ #define SPU_CORE_NUM    2
+ #define SPU_VOICE_NUM   24
+@@ -440,6 +445,9 @@ int sceSdBlockTrans(short chan, u_short mode, u_char *iopaddr, u_int size, u_int
+         int now = BlockTransNowAddr(core);
+ 
+         MioPan_VoiceAutoDmaStop(core);
++#ifdef __3DS__
++        PortMovieSoundStops();
++#endif
+         return now;
+     }
+ 
+@@ -455,6 +463,9 @@ int sceSdBlockTrans(short chan, u_short mode, u_char *iopaddr, u_int size, u_int
+                   ? (start_addr - (u_int)(uintptr_t)iopaddr) : 0u;
+ 
+         MioPan_VoiceAutoDmaStart(core, iopaddr, size, off);
++#ifdef __3DS__
++        PortMovieSoundStarts(core, size, off);
++#endif
+     }
+ 
+     if (sd_core[core].trans_handler != NULL)
+diff --git a/zero_rom/zero2np/src/sdk/iop_voice.cpp b/zero_rom/zero2np/src/sdk/iop_voice.cpp
+index 0fe3bd3..3420536 100644
+--- a/zero_rom/zero2np/src/sdk/iop_voice.cpp
++++ b/zero_rom/zero2np/src/sdk/iop_voice.cpp
+@@ -1545,6 +1545,10 @@ static void RunWithoutDevice(void)
+     }
+ }
+ 
++#ifdef __3DS__
++extern "C" uint64_t MioPan_ProfilerNow(void);
++volatile uint32_t PortMixBusy; /* ticks / 64 */
++#endif
+ static int SDLCALL VoiceThreadMain(void *arg)
+ {
+     (void)arg;
+@@ -1569,6 +1573,9 @@ static int SDLCALL VoiceThreadMain(void *arg)
+         if (audio_dev == 0)
+             RunWithoutDevice();
+ 
++#ifdef __3DS__
++        const uint64_t mix_from = MioPan_ProfilerNow();
++#endif
+         LockVoices();
+         {
+             /* One query per pass, not one per voice per block: SDL takes the
+@@ -1601,6 +1608,11 @@ static int SDLCALL VoiceThreadMain(void *arg)
+             }
+         }
+         UnlockVoices();
++#ifdef __3DS__
++        PortMixBusy += (uint32_t)((MioPan_ProfilerNow() - mix_from) >> 6);
++        SDL_Delay(4); /* the device holds more than that, and each wake-up costs */
++        continue;
++#endif
+ 
+         SDL_Delay(2);
+     }
+@@ -1885,6 +1897,17 @@ void MioPan_VoiceSetParam(int core, int voice, int reg, u_short value)
+     if (!voice_ready)
+         return;
+ 
++#ifdef __3DS__
++    /* PORT: the volume thread rewrites all 48 voices every round, nearly always
++     * with the value already there.  One core, aligned 16-bit reads. */
++    if (const IopVoice *now = VoiceAt(core, voice))
++    {
++        if ((reg == (SD_VP_VOLL >> 8) && now->voll == value) ||
++            (reg == (SD_VP_VOLR >> 8) && now->volr == value))
++            return;
++    }
++#endif
++
+     LockVoices();
+     IopVoice *v = VoiceAt(core, voice);
+     if (v != NULL)
+diff --git a/zero_rom/zero2np/src/sdk/libgraph.cpp b/zero_rom/zero2np/src/sdk/libgraph.cpp
+index 243eadf..5757f05 100644
+--- a/zero_rom/zero2np/src/sdk/libgraph.cpp
++++ b/zero_rom/zero2np/src/sdk/libgraph.cpp
+@@ -143,12 +143,39 @@ static void WaitForVblank(VblankLimiter *limiter)
+     }
+ }
+ 
++#ifdef __3DS__
++/* The console takes the memory of a thread still running at exit from under it. */
++static std::atomic<int> s_vblank_stop{0}; /* 1 asked, 2 done */
++extern "C" int MioPan_VblankShutdown(void)
++{
++    if (s_vblank_thread == 0)
++    {
++        return 1;
++    }
++    int none = 0;
++    s_vblank_stop.compare_exchange_strong(none, 1);
++    for (int i = 0; i < 100 && s_vblank_stop.load() != 2; i++)
++    {
++        MioPan_Sleep(5);
++    }
++    MioPan_Sleep(20); /* off the end of its own code */
++    return s_vblank_stop.load() == 2;
++}
++#endif
++
+ static void VblankThreadMain(void *data)
+ {
+     (void)data;
+ 
+     for (;;)
+     {
++#ifdef __3DS__
++        if (s_vblank_stop.load() != 0)
++        {
++            s_vblank_stop.store(2);
++            return;
++        }
++#endif
+         sceGsVCallbackFunc callback;
+ 
+         /* The window is in the background and the game is paused: no field
+diff --git a/zero_rom/zero2np/src/sdk/libmc.cpp b/zero_rom/zero2np/src/sdk/libmc.cpp
+index 5828a01..0c9352b 100644
+--- a/zero_rom/zero2np/src/sdk/libmc.cpp
++++ b/zero_rom/zero2np/src/sdk/libmc.cpp
+@@ -110,6 +110,15 @@ std::string NormalizeName(const char *name)
+     return s;
+ }
+ 
++#ifdef __3DS__
++} void VitaLog(const char *fmt, ...); namespace {
++/* One line a request on the card; reads and directory polls only when they fail. */
++void Say(const char *what, const char *name, int size)
++{
++    VitaLog("card: %s %s %d -> %d", what, name, size, sync_result);
++}
++#endif
++
+ int PostResult(int result)
+ {
+     sync_result  = result;
+@@ -180,6 +189,21 @@ int Clusters(std::uintmax_t bytes)
+     return (int)((bytes + (MC_CLUSTER_SIZE - 1)) / MC_CLUSTER_SIZE);
+ }
+ 
++#ifdef __3DS__
++/* This C++ library cannot read a directory at all: its iterators end at once,
++ * so every save looked like an empty folder, "Game Data is corrupted". */
++struct Entry { std::string name; bool dir; std::uintmax_t size; };
++std::vector<Entry> List(const std::filesystem::path &dir);
++#include "../../../../../port/dirlist_3ds.inc"
++
++int UsedClusters(const std::filesystem::path &root)
++{
++    int used = 0;
++    for (const Entry &e : List(root))
++        used += e.dir ? 1 + UsedClusters(root / e.name) : Clusters(e.size);
++    return used;
++}
++#else
+ int UsedClusters(const std::filesystem::path &root)
+ {
+     std::error_code ec;
+@@ -206,9 +230,16 @@ int UsedClusters(const std::filesystem::path &root)
+ 
+     return used;
+ }
++#endif
+ 
+ } /* namespace */
+ 
++#ifdef __3DS__
++#define SAY(what, name, size) Say(what, name, size)
++#else
++#define SAY(what, name, size) ((void)0)
++#endif
++
+ extern "C" {
+ 
+ int sceMcInit(void)
+@@ -224,6 +255,17 @@ int sceMcInit(void)
+         }
+     }
+ 
++#ifdef __3DS__
++    /* An empty save folder, as earlier builds left, reads as a broken save. */
++    for (const Entry &e : List(CardRoot(0, 0)))
++    {
++        if (e.dir && List(CardRoot(0, 0) / e.name).empty())
++        {
++            const bool gone = RemoveDir(CardRoot(0, 0) / e.name);
++            VitaLog("card: empty folder %s taken away%s", e.name.c_str(), gone ? "" : " (failed)");
++        }
++    }
++#endif
+     sync_pending = 0;
+     sync_result  = sceMcResSucceed;
+     init_done    = 1;
+@@ -323,7 +365,7 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
+         /* A console says "no entry", which the game reads as "no save yet" and
+          * answers by offering to make one.  An empty listing instead reads as a
+          * directory with its files missing: "Game Data is corrupted". */
+-        return PostResult(MioPan_CdTableIsUs() ? sceMcResNoEntry : 0);
++        { PostResult(MioPan_CdTableIsUs() ? sceMcResNoEntry : 0); SAY("list", name, maxent); return 0; }
+     }
+ 
+     /* "." and ".." first -- the game indexes past them by position. */
+@@ -340,6 +382,21 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
+         count++;
+     }
+ 
++#ifdef __3DS__
++    for (const Entry &e : List(dir))
++    {
++        if (count >= maxent || e.name.size() >= sizeof(table[count].EntryName))
++        {
++            continue;
++        }
++        table[count].AttrFile = sceMcFileAttrReadable | sceMcFileAttrWriteable |
++                                (e.dir ? sceMcFileAttrSubdir
++                                       : sceMcFileAttrFile | sceMcFileAttrClosed);
++        table[count].FileSizeByte = e.dir ? 0 : (unsigned int)e.size;
++        std::memcpy(table[count].EntryName, e.name.c_str(), e.name.size() + 1);
++        count++;
++    }
++#else
+     for (std::filesystem::directory_iterator it(dir, ec), end;
+          it != end && !ec && count < maxent; it.increment(ec))
+     {
+@@ -365,8 +422,9 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
+         std::memcpy(table[count].EntryName, leaf.c_str(), leaf.size() + 1);
+         count++;
+     }
++#endif
+ 
+-    return PostResult(count);
++    { PostResult(count); SAY("list", name, maxent); return 0; }
+ }
+ 
+ int sceMcOpen(int port, int slot, const char *name, int mode)
+@@ -402,19 +460,19 @@ int sceMcOpen(int port, int slot, const char *name, int mode)
+     fp = MioPan_FileOpen(MioPanSave::PathUtf8(path).c_str(), fmode);
+     if (fp == 0)
+     {
+-        return PostResult(sceMcResNoEntry);
++        { PostResult(sceMcResNoEntry); SAY("open", name, mode); return 0; }
+     }
+ 
+     fd = AllocHandle(fp, path);
+     if (fd < 0)
+     {
+         MioPan_FileCloseHandle(fp);
+-        return PostResult(sceMcResUpLimitHandle);
++        { PostResult(sceMcResUpLimitHandle); SAY("open", name, mode); return 0; }
+     }
+ 
+     /* The fd travels back as the operation's result, which is what
+      * MemoryCardFileOpenMain() stores through its `fd` out-parameter. */
+-    return PostResult(fd);
++    { PostResult(fd); SAY("open", name, mode); return 0; }
+ }
+ 
+ int sceMcClose(int fd)
+@@ -429,7 +487,7 @@ int sceMcClose(int fd)
+     f = GetHandle(fd);
+     if (f == 0)
+     {
+-        return PostResult(sceMcResNoEntry);
++        { PostResult(sceMcResNoEntry); SAY("close", "", fd); return 0; }
+     }
+ 
+     const int result = MioPan_FileCloseHandle(f->fp) == 0
+@@ -437,7 +495,7 @@ int sceMcClose(int fd)
+     f->fp = 0;
+     f->path.clear();
+ 
+-    return PostResult(result);
++    { PostResult(result); SAY("close", "", fd); return 0; }
+ }
+ 
+ int sceMcRead(int fd, void *buff, int size)
+@@ -453,11 +511,11 @@ int sceMcRead(int fd, void *buff, int size)
+     f = GetHandle(fd);
+     if (f == 0 || buff == 0 || size < 0)
+     {
+-        return PostResult(sceMcResNoEntry);
++        { PostResult(sceMcResNoEntry); SAY("read", "", size); return 0; }
+     }
+ 
+     got = MioPan_FileRead(f->fp, buff, (std::size_t)size);
+-    return PostResult((int)got);
++    { PostResult((int)got); SAY("read", "", size); return 0; }
+ }
+ 
+ int sceMcWrite(int fd, const void *buff, int size)
+@@ -473,13 +531,13 @@ int sceMcWrite(int fd, const void *buff, int size)
+     f = GetHandle(fd);
+     if (f == 0 || buff == 0 || size < 0)
+     {
+-        return PostResult(sceMcResNoEntry);
++        { PostResult(sceMcResNoEntry); SAY("write", "", size); return 0; }
+     }
+ 
+     put = MioPan_FileWrite(f->fp, buff, (std::size_t)size);
+     if (put != (std::size_t)size || MioPan_FileFlush(f->fp) != 0)
+-        return PostResult(WriteFailure(f->path, (std::uintmax_t)size));
+-    return PostResult((int)put);
++        { PostResult(WriteFailure(f->path, (std::uintmax_t)size)); SAY("write", "", size); return 0; }
++    { PostResult((int)put); SAY("write", "", size); return 0; }
+ }
+ 
+ int sceMcMkdir(int port, int slot, const char *name)
+@@ -497,10 +555,10 @@ int sceMcMkdir(int port, int slot, const char *name)
+     std::filesystem::create_directories(path, ec);
+     if (!std::filesystem::is_directory(path, ec))
+     {
+-        return PostResult(sceMcResFullDevice);
++        { PostResult(sceMcResFullDevice); SAY("mkdir", name, 0); return 0; }
+     }
+ 
+-    return PostResult(sceMcResSucceed);
++    { PostResult(sceMcResSucceed); SAY("mkdir", name, 0); return 0; }
+ }
+ 
+ int sceMcDelete(int port, int slot, const char *name)
+@@ -517,20 +575,32 @@ int sceMcDelete(int port, int slot, const char *name)
+ 
+     if (!std::filesystem::exists(path, ec))
+     {
+-        return PostResult(sceMcResNoEntry);
++        { PostResult(sceMcResNoEntry); SAY("delete", name, 0); return 0; }
+     }
+ 
+     /* A directory only goes away once it is empty, matching the card: that is
+      * why MemoryCardDirDelMain() empties it first and deletes it after. */
+     if (std::filesystem::is_directory(path, ec) &&
++#ifdef __3DS__
++        !List(path).empty())
++#else
+         !std::filesystem::is_empty(path, ec))
++#endif
+     {
+-        return PostResult(sceMcResNotEmpty);
++        { PostResult(sceMcResNotEmpty); SAY("delete", name, 0); return 0; }
+     }
+ 
+     CloseLeftOpen(path);
++#ifdef __3DS__
++    if (std::filesystem::is_directory(path, ec))
++    {
++        PostResult(RemoveDir(path) ? sceMcResSucceed : sceMcResDeniedPermit);
++        SAY("delete", name, 0);
++        return 0;
++    }
++#endif
+     std::filesystem::remove(path, ec);
+-    return PostResult(ec ? sceMcResDeniedPermit : sceMcResSucceed);
++    { PostResult(ec ? sceMcResDeniedPermit : sceMcResSucceed); SAY("delete", name, 0); return 0; }
+ }
+ 
+ int sceMcFormat(int port, int slot)
+@@ -545,7 +615,16 @@ int sceMcFormat(int port, int slot)
+ 
+     root = CardRoot(port, slot);
+ 
++#ifdef __3DS__
++    for (const Entry &e : List(root))
++    {
++        for (const Entry &f : e.dir ? List(root / e.name) : std::vector<Entry>())
++            std::filesystem::remove(root / e.name / f.name, ec);
++        e.dir ? (void)RemoveDir(root / e.name) : (void)std::filesystem::remove(root / e.name, ec);
++    }
++#else
+     std::filesystem::remove_all(root, ec);
++#endif
+     std::filesystem::create_directories(root, ec);
+ 
+     return PostResult(ec ? sceMcResDeniedPermit : sceMcResSucceed);
+diff --git a/zero_rom/zero2np/src/sdk/libpad.cpp b/zero_rom/zero2np/src/sdk/libpad.cpp
+index 08bb3b6..cdc599c 100644
+--- a/zero_rom/zero2np/src/sdk/libpad.cpp
++++ b/zero_rom/zero2np/src/sdk/libpad.cpp
+@@ -116,7 +116,12 @@ int scePadRead(int port, int slot, unsigned char *rdata)
+ 
+     for (i = 0; i < MIOPAN_STICK_COUNT; i++)
+     {
++#ifdef __3DS__
++        extern unsigned char PortStickValue(int i); /* port/main_3ds.cpp */
++        rdata[s_stick_rdata_byte[i]] = PortStickValue(i);
++#else
+         rdata[s_stick_rdata_byte[i]] = MioPan_InputStickValue(i);
++#endif
+     }
+ 
+     // DualShock 2 pressure order differs from the logical button order.
+@@ -124,8 +129,14 @@ int scePadRead(int port, int slot, unsigned char *rdata)
+     for (i = 0; i < 12; ++i)
+     {
+         const int button = pressure_buttons[i];
++#ifdef __3DS__
++        /* No pressure in these buttons: all the way down, or up.  Said here, not by
++         * wrapping the call, which link-time building leaves out. */
++        rdata[8 + i] = (raw_buttons & s_button_bits[button]) != 0 ? 0 : 0xff;
++#else
+         rdata[8 + i] = (raw_buttons & s_button_bits[button]) != 0 ? 0
+             : MioPan_InputButtonPressure(button);
++#endif
+     }
+ 
+     return 1;
+diff --git a/zero_rom/zero2np/src/sdk/vu0_lib.cpp b/zero_rom/zero2np/src/sdk/vu0_lib.cpp
+index f931b32..4139d70 100644
+--- a/zero_rom/zero2np/src/sdk/vu0_lib.cpp
++++ b/zero_rom/zero2np/src/sdk/vu0_lib.cpp
+@@ -1,10 +1,11 @@
++#include <string.h>
+ #include "libvu0.h"
+ #include "cglm/call/mat4.h"
+ #ifdef __vita__
+ #include "cglm/mat4.h"
+ #endif
+ #include <math.h>
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+ #include <arm_neon.h>
+ #endif
+ 
+@@ -46,7 +47,10 @@ static void _sceVu0ecossin(int sign, float t, float* sin, float* cos)
+ 
+ void sceVu0ScaleVectorXYZ(sceVu0FVECTOR v0, sceVu0FVECTOR v1, float s)
+ {
++    /* W is not scaled, but it is stored (0x28ab48; found by MioPan, 9a6a893). */
++    const float w = v1[3];
+     glm_vec3_scale(v1, s, v0);
++    v0[3] = w;
+ }
+ 
+ void sceVu0AddVector(sceVu0FVECTOR v0, const sceVu0FVECTOR v1,
+@@ -119,6 +123,21 @@ void sceVu0CameraMatrix(sceVu0FMATRIX m, sceVu0FVECTOR p, sceVu0FVECTOR zd,
+ 
+ void sceVu0MulMatrix(sceVu0FMATRIX m0, sceVu0FMATRIX m1, sceVu0FMATRIX m2)
+ {
++#ifdef __3DS__
++    /* A row of m2 at a time, both matrices read before anything is written. */
++    float a[4][4], b[4][4];
++    __builtin_memcpy(a, m1, sizeof(a));
++    __builtin_memcpy(b, m2, sizeof(b));
++    for (int c = 0; c < 4; c++)
++    {
++        const float a0 = a[0][c], a1 = a[1][c], a2 = a[2][c], a3 = a[3][c];
++        m0[0][c] = a0 * b[0][0] + a1 * b[0][1] + a2 * b[0][2] + a3 * b[0][3];
++        m0[1][c] = a0 * b[1][0] + a1 * b[1][1] + a2 * b[1][2] + a3 * b[1][3];
++        m0[2][c] = a0 * b[2][0] + a1 * b[2][1] + a2 * b[2][2] + a3 * b[2][3];
++        m0[3][c] = a0 * b[3][0] + a1 * b[3][1] + a2 * b[3][2] + a3 * b[3][3];
++    }
++    return;
++#endif
+ #ifdef __vita__
+     /* The same NEON product, inline: it reads both operands before it writes,
+      * so the zeroed temporary, the call and the copy are not needed. */
+@@ -174,7 +193,10 @@ void sceVu0RotMatrixX(sceVu0FMATRIX m0, sceVu0FMATRIX m1, float rx)
+ {
+     float sin; float cos;
+     int sign;
+-    mat4 out = {0};
++    mat4 out;
++#ifndef __3DS__
++    memset(out, 0, sizeof(out));
++#endif
+ 
+     if (rx < 0.0f)
+     {
+@@ -189,6 +211,23 @@ void sceVu0RotMatrixX(sceVu0FMATRIX m0, sceVu0FMATRIX m1, float rx)
+ 
+     _sceVu0ecossin(sign, rx, &sin, &cos);
+ 
++#ifdef __3DS__
++    /* The same product without the terms that are times nought or one. */
++    for (int i = 0; i < 4; i++)
++    {
++        const float b = m1[i][1], c = m1[i][2];
++        out[i][1] = cos * b - sin * c;
++        out[i][2] = sin * b + cos * c;
++        if (m0 != m1)
++        {
++            m0[i][0] = m1[i][0];
++            m0[i][3] = m1[i][3];
++        }
++        m0[i][1] = out[i][1];
++        m0[i][2] = out[i][2];
++    }
++    return;
++#endif
+     for (int i = 0; i < 4; i++)
+     {
+         out[i][0] = 1.0f * m1[i][0] + 0.0f * m1[i][1] + 0.0f * m1[i][2] + 0.0f * m1[i][3];
+@@ -205,7 +244,10 @@ void sceVu0RotMatrixY(sceVu0FMATRIX m0, sceVu0FMATRIX m1, float ry)
+     float sin; float cos;
+     int sign;
+ 
+-    mat4 out = {0};
++    mat4 out;
++#ifndef __3DS__
++    memset(out, 0, sizeof(out));
++#endif
+ 
+     if (ry < 0.0f)
+     {
+@@ -220,6 +262,23 @@ void sceVu0RotMatrixY(sceVu0FMATRIX m0, sceVu0FMATRIX m1, float ry)
+ 
+     _sceVu0ecossin(sign, ry, &sin, &cos);
+ 
++#ifdef __3DS__
++    /* The same product without the terms that are times nought or one. */
++    for (int i = 0; i < 4; i++)
++    {
++        const float b = m1[i][0], c = m1[i][2];
++        out[i][0] = cos * b + sin * c;
++        out[i][2] = cos * c - sin * b;
++        if (m0 != m1)
++        {
++            m0[i][1] = m1[i][1];
++            m0[i][3] = m1[i][3];
++        }
++        m0[i][0] = out[i][0];
++        m0[i][2] = out[i][2];
++    }
++    return;
++#endif
+     for (int i = 0; i < 4; i++)
+     {
+         out[i][0] =  cos * m1[i][0] + 0.0f * m1[i][1] +  sin * m1[i][2] + 0.0f * m1[i][3];
+@@ -236,7 +295,10 @@ void sceVu0RotMatrixZ(sceVu0FMATRIX m0, sceVu0FMATRIX m1, float rz)
+     float sin; float cos;
+     int sign;
+ 
+-    mat4 out = {0};
++    mat4 out;
++#ifndef __3DS__
++    memset(out, 0, sizeof(out));
++#endif
+ 
+     if (rz < 0.0f)
+     {
+@@ -251,6 +313,23 @@ void sceVu0RotMatrixZ(sceVu0FMATRIX m0, sceVu0FMATRIX m1, float rz)
+ 
+     _sceVu0ecossin(sign, rz, &sin, &cos);
+ 
++#ifdef __3DS__
++    /* The same product without the terms that are times nought or one. */
++    for (int i = 0; i < 4; i++)
++    {
++        const float b = m1[i][0], c = m1[i][1];
++        out[i][0] = cos * b - sin * c;
++        out[i][1] = sin * b + cos * c;
++        if (m0 != m1)
++        {
++            m0[i][2] = m1[i][2];
++            m0[i][3] = m1[i][3];
++        }
++        m0[i][0] = out[i][0];
++        m0[i][1] = out[i][1];
++    }
++    return;
++#endif
+     for (int i = 0; i < 4; i++)
+     {
+         out[i][0] =  cos * m1[i][0] + -sin * m1[i][1] + 0.0f * m1[i][2] + 0.0f * m1[i][3];
+@@ -508,7 +587,7 @@ void sceVu0LoadMatrix1(sceVu0FMATRIX m0)
+     sceVu0CopyMatrix(s_blend_matrix1, m0);
+ }
+ 
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+ static inline float32x4_t BlendRotate(sceVu0FMATRIX m, float32x4_t v)
+ {
+     float32x4_t r = vmulq_lane_f32(vld1q_f32(m[0]), vget_low_f32(v), 0);
+@@ -517,7 +596,7 @@ static inline float32x4_t BlendRotate(sceVu0FMATRIX m, float32x4_t v)
+ }
+ #endif
+ 
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+ /* sceVu0BlendVertex() / sceVu0BlendNormal() over a list: the same sums, with
+  * both matrices kept in registers. */
+ void VitaBlendList(float (*dst)[4], const float (*src)[4], int count, const float (*m0)[4],
+@@ -555,7 +634,7 @@ void VitaBlendList(float (*dst)[4], const float (*src)[4], int count, const floa
+ 
+ void sceVu0BlendVertex(sceVu0FVECTOR v0, sceVu0FVECTOR v1)
+ {
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+     {
+         const float32x4_t a = vld1q_f32(v1), b = vld1q_f32(v1 + 4);
+         const float w = vgetq_lane_f32(a, 3);
+@@ -587,7 +666,7 @@ void sceVu0BlendVertex(sceVu0FVECTOR v0, sceVu0FVECTOR v1)
+    _CalcWeightedLocalWorldMatrix parks in matRet[3][3]. */
+ void sceVu0BlendNormal(sceVu0FVECTOR v0, sceVu0FVECTOR v1)
+ {
+-#ifdef __vita__
++#if defined(__vita__) && defined(__ARM_NEON)
+     {
+         const float32x4_t a = vld1q_f32(v1), b = vld1q_f32(v1 + 4);
+         const float w = vgetq_lane_f32(a, 3), scale = s_blend_matrix0[3][3];
+diff --git a/zero_rom/zero2np/src/system/iop/iop_snd.c b/zero_rom/zero2np/src/system/iop/iop_snd.c
+index 9bde0ce..6a7c54c 100644
+--- a/zero_rom/zero2np/src/system/iop/iop_snd.c
++++ b/zero_rom/zero2np/src/system/iop/iop_snd.c
+@@ -93,7 +93,14 @@
+ #define SND_TH_STACK        0x800
+ /* One tick per 500 us.  Everything iopSndMain() does is a volume step, so the
+  * ramp rates below are per half-millisecond, not per frame. */
+-#define SND_TIMER_USEC      500
++#ifdef __3DS__
++/* PORT: at 500 us one round takes longer than the interval here, so the thread
++ * never sleeps.  Wake 8x less often and take 8x bigger volume steps. */
++#define SND_TICK_SCALE      8
++#else
++#define SND_TICK_SCALE      1
++#endif
++#define SND_TIMER_USEC      (500 * SND_TICK_SCALE)
+ #define SND_TIMER_SOURCE    1
+ #define SND_TIMER_SIZE      32
+ #define SND_TIMER_PRESCALE  1
+@@ -101,8 +108,8 @@
+ /* Volume ramp rates, in SPU volume units per tick.  Fading out is deliberately
+  * much faster than fading in -- iop_pcmstream.c's iopPauseSubB() uses exactly
+  * double both of these for the same reason. */
+-#define VOL_STEP_UP         0x96    /* 150 */
+-#define VOL_STEP_DOWN       400
++#define VOL_STEP_UP         (0x96 * SND_TICK_SCALE)    /* 150 */
++#define VOL_STEP_DOWN       (400 * SND_TICK_SCALE)
+ 
+ static int            effect_voices[SPU_CORE_NUM];                           /* bss 1d18 */
+ static int            key_on_voices[SPU_CORE_NUM];                           /* bss 1d20 */
+@@ -118,6 +125,9 @@ static int            spu_stop_block_adrs;                                   /*
+ static int            spu_stop_block_end_adrs;                               /* bss 1fac */
+ static int            pre_end_voice[SPU_CORE_NUM];                           /* bss 1fb0 */
+ int                   now_effect_mode[SPU_CORE_NUM];                         /* data 310 */
++#ifdef __3DS__
++#define clock s_snd_clock /* newlib already has clock() */
++#endif
+ static SysClock       clock;                                                 /* bss 1fb8 */
+ 
+ static void   KeyOnVoices(int core, int voice_no);
+@@ -589,6 +599,9 @@ static void iopSndSetTimer(void *common)
+         PrintAssertReal("Can NOT start hard timer ...\n");
+ }
+ 
++#ifdef __3DS__
++extern "C" void MioPan_IopForgetWakeups(void);
++#endif
+ void iopSndMain(void)
+ {
+     int core;
+@@ -642,6 +655,9 @@ void iopSndMain(void)
+         }
+ 
+         /* Woken again by _intr_iopSndTimer(). */
++#ifdef __3DS__
++        MioPan_IopForgetWakeups();
++#endif
+         SleepThread();
+     }
+ }
