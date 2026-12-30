@@ -24,7 +24,7 @@ Loading, the SAVE button, photos and camera aiming are not yet confirmed on a co
 ## Install
 1. Copy `IMG_BD.BIN` to a folder called `fatalframe2` in the root of the SD card.
 2. Check that `3ds/dspfirm.cdc` is on the card. Without it the game is silent.
-3. Install the `.cia` with FBI, and start "FF2 3DS" from the HOME Menu.
+3. Download the `.cia` from the [Releases page](https://github.com/rula-commits/Fatal-Frame-II-3DS/releases), install it with FBI, and start "FF2 3DS" from the HOME Menu.
 
 There is no Homebrew Launcher version (`.3dsx`): it gets too little memory. Please use the `.cia`.
 
