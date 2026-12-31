@@ -75,6 +75,7 @@ GfxVtx *GfxTriangles(GfxTex *t, bool repeat_u, bool repeat_v, int count, int dep
  * projection runs near -> w, far -> 0. ---- */
 void GfxSetCamera(const float *view, const float *projection);
 /* fog = fMin, fMax, FA, FB on the GS scale (0..255). */
+void GfxFinish(void); /* waits for the chip, before the program ends */
 void GfxSetFog(bool on, const float *fog, uint32_t rgb);
 void GfxResumeFog(void);
 void GfxResumeCamera(void);

@@ -1400,6 +1400,12 @@ void GfxResumeCamera(void)
 }
 
 
+/* The program ends: nothing the chip still reads may be given back. */
+void GfxFinish(void)
+{
+    if (s_ready) C3D_WaitLastFrame();
+}
+
 void GfxSetFog(bool on, const float *fog, uint32_t rgb)
 {
     g_fog_kept.set = true;

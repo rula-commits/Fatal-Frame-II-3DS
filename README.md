@@ -13,8 +13,6 @@ played on a real console. Nobody has finished the game on it yet. Expect glitche
 - Optional Japanese voices with English subtitles, from your own Japanese disc
 - Aiming the Camera Obscura by turning the console or dragging on the touch screen
 
-Loading, the SAVE button, photos and camera aiming are not yet confirmed on a console.
-
 ## What you need
 - A **New** Nintendo 3DS, 3DS XL, or 2DS XL with custom firmware. The older models are too slow and have too little memory.
 - About 2.5 GB free on the SD card
@@ -40,6 +38,8 @@ then tap VOICES on the bottom screen. This needs another 2.5 GB or so.
 | A | Raise or lower the camera |
 | X | Menu, close the map |
 | SELECT, START | Map, pause |
+| Touch: CAMERA | Camera page: the original angles, behind Mio, or through her eyes; all three with zoom (also on the 3D slider), height, and dragging to look around |
+| Camera page: FREEZE | Photo view: the game stops and the camera moves freely. Circle pad moves, C-stick or a drag looks, L and R go down and up, A saves the picture to `fatalframe2/photos`, B goes on. Works with the Camera Obscura raised |
 | Touch: TITLE, QUIT | On the settings page. Tap twice: unsaved progress is lost |
 | L, R, ZL, ZR, C-Stick | As on the PS2 |
 | START + SELECT | Quit |
@@ -51,10 +51,11 @@ WIDE on AUTO shows 800 columns where the console can keep up, and 400 where that
 - Most of the game after the first house has not been tested on a console, including photos and ghost fights.
 - The picture rate moves between 10 and 30 a second, depending on the place and the console's load. The game itself runs at its normal speed.
 - Characters' cast shadows are not drawn.
+- Rooms were made for fixed angles: from any other place some walls or ceilings can be missing or black.
 - Only the US version's data is supported. European discs have not been tried.
 
 ## Reporting a problem
-Send `fatalframe2/log.txt` from the SD card, a photo of the screen, and what you did just before.
+Send `fatalframe2/log.txt` (or `log_previous.txt`, if you have started the game again since) from the SD card, a photo of the screen, and what you did just before.
 **Never attach game files.** That includes the `picture1.bin` files the game can save, which hold game textures. Requests for them will be deleted.
 
 ## Build it yourself

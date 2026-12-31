@@ -1027,6 +1027,532 @@ index 2f0c616..dc8307f 100644
      cos = cosf(r);                                                  /* 1633 */
      sin = sinf(r);                                                  /* 1634 */
      val = 1.0f - cos;                                               /* 1635 */
+diff --git a/zero_rom/zero2np/src/ingame/camera/first_person_camera.c b/zero_rom/zero2np/src/ingame/camera/first_person_camera.c
+index a63281c..60e0d0d 100644
+--- a/zero_rom/zero2np/src/ingame/camera/first_person_camera.c
++++ b/zero_rom/zero2np/src/ingame/camera/first_person_camera.c
+@@ -30,6 +30,7 @@
+ #include "../../graphics/graph3d/gra3d.h"       /* gra3dcam*                   */
+ #include "../../miopan/io/miopan_input.h"       /* mouse look                  */
+ #include "../../miopan/miopan_config.h"         /* [game] first_person         */
++#include "../../miopan/rendering/miopan_scenery.h"
+ #include "../../system/os/system.h"             /* GetPALMode                  */
+ #include "../../system/pad/pad.h"               /* pad                         */
+ #include "../plyr/unit_ctl.h"                   /* RotLimitChk                 */
+@@ -83,6 +84,12 @@ static float       fp_lag_yaw;
+ static float       fp_last_pos[3];
+ static float       fp_last_yaw;
+ 
++/* PORT 3DS: the touch screen's camera page, as in third_person_camera.c. */
++extern "C" int   PortViewDrag(float *yaw, float *pitch);
++extern "C" int   PortViewBehind(void);
++extern "C" float PortViewFov(float fov);
++extern "C" float PortViewHeight(void);
++
+ int FirstPersonEnabled(void)
+ {
+     return miopan_config.game.first_person != 0;
+@@ -174,6 +181,15 @@ void FirstPersonLookCtrl(void)
+         yaw   += mouse_yaw;
+         pitch += mouse_pitch;
+     }
++    if (PortViewDrag(&mouse_yaw, &mouse_pitch) != 0)    /* PORT 3DS */
++    {
++        yaw   += mouse_yaw;
++        pitch += mouse_pitch;
++    }
++    if (PortViewBehind() != 0)                          /* here: level again */
++    {
++        pitch = -fp_pitch;
++    }
+ 
+     pMoveBox->rot[1] += yaw;
+     RotLimitChk(&pMoveBox->rot[1]);
+@@ -269,6 +285,21 @@ void FirstPersonCameraCtrl(int may_take)
+     Eye[0] += fp_lag_pos[0];
+     Eye[1] += fp_lag_pos[1];
+     Eye[2] += fp_lag_pos[2];
++    if (PortViewHeight() != 0.0f)                       /* PORT 3DS: on tiptoe, or crouched */
++    {
++        float up = PortViewHeight();
++
++        if (up > 0.0f)
++        {
++            const float dir[3] = { 0.0f, -1.0f, 0.0f };
++            float       room;
++
++            MioPan_SceneryGather();
++            room = MioPan_SceneryCast(Eye, dir, up + 60.0f, 28.0f, 60.0f) - 60.0f;
++            up   = room < 0.0f ? 0.0f : (room < up ? room : up);
++        }
++        Eye[1] -= up;
++    }
+     Eye[3] = 1.0f;
+     gra3dcamSetPosition(Eye);
+ 
+@@ -283,7 +314,7 @@ void FirstPersonCameraCtrl(int may_take)
+ 
+     /* Fixed up: a roll the map camera's record carried does not survive. */
+     gra3dcamSetTarget(Target, 1);
+-    gra3dcamSetFov(miopan_config.game.first_person_fov * FP_PI / 180.0f);
++    gra3dcamSetFov(PortViewFov(miopan_config.game.first_person_fov * FP_PI / 180.0f));
+     gra3dApplyCamera(NULL, 1);
+ 
+     fp_view = 1;
+diff --git a/zero_rom/zero2np/src/ingame/camera/map_camera.c b/zero_rom/zero2np/src/ingame/camera/map_camera.c
+index b3ab3e5..e3982d6 100644
+--- a/zero_rom/zero2np/src/ingame/camera/map_camera.c
++++ b/zero_rom/zero2np/src/ingame/camera/map_camera.c
+@@ -254,6 +254,8 @@ void CameraMain(void)                                                   /* 136 *
+                 ThirdPersonCameraCtrl(may_take != 0 &&
+                                       (pMcCtrl->EventCamFlg == 0 ||
+                                        plyr_wrk.cmn_wrk.mode != PLMODE_DOOR));
++                OriginalCameraCtrl(app_camera.mode == MAP_CAM_MODE_NORMAL &&
++                                   pMcCtrl->CamTarget == 0 && pMcCtrl->EventCamFlg == 0);
+             }
+         }
+     }
+diff --git a/zero_rom/zero2np/src/ingame/camera/third_person_camera.c b/zero_rom/zero2np/src/ingame/camera/third_person_camera.c
+index 6afbe44..dcd3593 100644
+--- a/zero_rom/zero2np/src/ingame/camera/third_person_camera.c
++++ b/zero_rom/zero2np/src/ingame/camera/third_person_camera.c
+@@ -107,6 +107,20 @@ static float       tp_last_rot;
+ static GRA3DCAMERA tp_game_camera;
+ static int         tp_game_camera_held;
+ 
++/* PORT 3DS: the camera page of the touch screen (port/main_3ds.cpp).  A finger's
++ * turn in radians, its "behind her" button, and its zoom put on an angle of view. */
++extern "C" int   PortViewDrag(float *yaw, float *pitch);
++extern "C" int   PortViewBehind(void);
++extern "C" float PortViewFov(float fov);
++extern "C" float PortViewHeight(void);
++
++/* 0 the game's own cameras, 1 behind her, 2 her eyes. */
++extern "C" void PortViewSet(int view)
++{
++    miopan_config.game.third_person = view == 1;
++    miopan_config.game.first_person = view == 2;
++}
++
+ int ThirdPersonEnabled(void)
+ {
+     return miopan_config.game.third_person != 0 && FirstPersonEnabled() == 0;
+@@ -220,6 +234,11 @@ void ThirdPersonLookCtrl(void)
+         yaw   += mouse_yaw;
+         pitch += mouse_pitch;
+     }
++    if (PortViewDrag(&mouse_yaw, &mouse_pitch) != 0)
++    {
++        yaw   += mouse_yaw;
++        pitch += mouse_pitch;
++    }
+ 
+     if (yaw != 0.0f || pitch != 0.0f)
+     {
+@@ -231,7 +250,7 @@ void ThirdPersonLookCtrl(void)
+         tp_look_idle++;
+     }
+ 
+-    if ((pad[0].one & TP_PAD_R3) != 0)
++    if ((pad[0].one & TP_PAD_R3) != 0 || PortViewBehind() != 0)
+     {
+         tp_recentre = 1;
+     }
+@@ -323,6 +342,28 @@ static void TpShoulderPoint(float *out)
+     }
+ }
+ 
++/* PORT 3DS: up or down by the touch screen's height slider, as far as ceiling and floor allow. */
++static float TpLift(const float *from)
++{
++    static float lift;
++    const float  want   = PortViewHeight();
++    const float  dir[3] = { 0.0f, want < 0.0f ? 1.0f : -1.0f, 0.0f };
++    float        room   = 0.0f;
++
++    if (want != 0.0f)
++    {
++        room = TpClamp(MioPan_SceneryCast(from, dir, fabsf(want) + TP_MARGIN, TP_RADIUS, TP_THIN) -
++                           TP_MARGIN, 0.0f, fabsf(want));
++        room = want < 0.0f ? -room : room;
++    }
++    lift += (room - lift) * 0.3f;
++    if (want > 0.0f && lift > room)
++    {
++        lift = room; /* never through a ceiling */
++    }
++    return fabsf(lift) < 1.0f ? 0.0f : lift;
++}
++
+ static void TpBoom(const float *from, const float *back)
+ {
+     const float want  = miopan_config.game.third_person_distance;
+@@ -388,7 +429,21 @@ void ThirdPersonCameraCtrl(int may_take)
+     }
+ 
+     TpShoulderPoint(from);
+-    TpBoom(from, back);
++    {
++        const float lift = TpLift(from);
++
++        from[1] -= lift;
++        TpBoom(from, back);
++        if (lift != 0.0f)
++        {
++            /* It tips towards her, or she would leave the picture. */
++            const float tip = tp_pitch - atan2f(lift * 0.75f, tp_boom < 300.0f ? 300.0f : tp_boom);
++
++            forward[0] = sinf(tp_yaw) * cosf(tip);
++            forward[1] = -sinf(tip);
++            forward[2] = cosf(tp_yaw) * cosf(tip);
++        }
++    }
+     for (i = 0; i < 3; i++)
+     {
+         eye[i]    = from[i] + back[i] * tp_boom;
+@@ -408,7 +463,7 @@ void ThirdPersonCameraCtrl(int may_take)
+     tp_game_camera_held = 1;
+     gra3dcamSetPosition(eye);
+     gra3dcamSetTarget(target, 1);
+-    gra3dcamSetFov(TP_RAD(miopan_config.game.third_person_fov));
++    gra3dcamSetFov(PortViewFov(TP_RAD(miopan_config.game.third_person_fov)));
+     gra3dApplyCamera(NULL, 1);
+ 
+     for (i = 0; i < 3; i++)
+@@ -425,3 +480,314 @@ void ThirdPersonCameraYield(void)
+     tp_view             = 0;
+     tp_game_camera_held = 0;
+ }
++
++/* --------------------------------------------------------------------------
++ *  PORT 3DS: the game's own angles, zoomed, raised, and turned by the touch
++ *  screen's camera page.  She stays at the place in the picture the angle gave
++ *  her, so a zoom closes in on her and a lift tips after her; the finger's turn
++ *  goes on top, and is given up when the game cuts to another angle.
++ * ------------------------------------------------------------------------ */
++#define OV_YAW_MAX    TP_RAD(70.0f)
++#define OV_PITCH_MAX  TP_RAD(35.0f)
++#define OV_CUT_MOVE   250.0f
++#define OV_CUT_TURN   0.97f             /* the cosine of 14 degrees */
++#define OV_BODY       550.0f            /* her chest, over her feet */
++#define OV_NEAR       150.0f
++#define OV_WALL       900.0f            /* a turn stops before a wall this near */
++#define OV_EDGE       600.0f            /* the same at the edge of the picture */
++#define OV_FAR        9000.0f           /* and before a place with nothing at all: the
++                                         * rooms have no walls where no angle looks */
++
++/* How far it is to something, looking this way; OV_FAR when there is nothing. */
++static float OvClear(const float *eye, float yaw, float pitch)
++{
++    const float dir[3] = { sinf(yaw) * cosf(pitch), -sinf(pitch), cosf(yaw) * cosf(pitch) };
++
++    return MioPan_ScenerySeen(eye, dir, OV_FAR);
++}
++
++/* Whether this place may come into the picture, for one of the angle's own at `own`. */
++static int OvFine(float clear, float own, float wall)
++{
++    return clear >= (own * 0.8f < wall ? own * 0.8f : wall) && (clear < OV_FAR || own >= OV_FAR);
++}
++
++/* Whether the picture may turn to there: its middle, and the edges that are coming in. */
++static int OvMayLook(const float *eye, float yaw, float pitch, float to_yaw, float to_pitch, float half)
++{
++    const float across = to_yaw < 0.0f ? -half : half;
++    const float along  = (to_pitch < 0.0f ? -half : half) * 0.6f;
++
++    return OvFine(OvClear(eye, yaw + to_yaw, pitch + to_pitch), OvClear(eye, yaw, pitch), OV_WALL) != 0 &&
++           (fabsf(to_yaw) < 0.02f ||
++            OvFine(OvClear(eye, yaw + to_yaw + across, pitch + to_pitch),
++                   OvClear(eye, yaw + across, pitch), OV_EDGE) != 0) &&
++           (fabsf(to_pitch) < 0.02f ||
++            OvFine(OvClear(eye, yaw + to_yaw, pitch + to_pitch + along),
++                   OvClear(eye, yaw, pitch + along), OV_EDGE) != 0);
++}
++
++/* Where `at` is in the picture of a camera at `eye`, as tangents; 0 if not before it. */
++static int OvTangents(const float *eye, float yaw, float pitch, const float *at, float *tx, float *ty)
++{
++    const float d[3]  = { at[0] - eye[0], at[1] - eye[1], at[2] - eye[2] };
++    const float along = d[0] * sinf(yaw) + d[2] * cosf(yaw);
++    const float depth = along * cosf(pitch) - d[1] * sinf(pitch);
++
++    if (depth < OV_NEAR)
++    {
++        return 0;
++    }
++    *tx = (d[0] * cosf(yaw) - d[2] * sinf(yaw)) / depth;
++    *ty = (-along * sinf(pitch) - d[1] * cosf(pitch)) / depth;
++    return 1;
++}
++
++void OriginalCameraCtrl(int may_take)
++{
++    static float turn_yaw;
++    static float turn_pitch;
++    static float last_pos[3];
++    static float last_dir[3];
++
++    const MOVE_BOX *mb = &plyr_wrk.cmn_wrk.mbox;
++    float           eye[4];
++    float           target[4];
++    float           dir[3];
++    float           at[3];
++    float           yaw;
++    float           pitch;
++    float           drag_yaw;
++    float           drag_pitch;
++    float           lift;
++    float           tx;
++    float           ty;
++    int             i;
++
++    if (ThirdPersonEnabled() != 0 || FirstPersonEnabled() != 0)
++    {
++        turn_yaw = turn_pitch = 0.0f;
++        return;
++    }
++    if (may_take == 0)
++    {
++        PortViewDrag(&drag_yaw, &drag_pitch);   /* not kept for later */
++        turn_yaw = turn_pitch = 0.0f;
++        return;
++    }
++
++    for (i = 0; i < 3; i++)
++    {
++        eye[i] = gra3dcamGetPosition()[i];
++        dir[i] = gra3dcamGetDirection()[i];
++        at[i]  = mb->pos[i];
++    }
++    at[1] -= OV_BODY;
++
++    if (TpDistance(eye, last_pos) > OV_CUT_MOVE ||
++        dir[0] * last_dir[0] + dir[1] * last_dir[1] + dir[2] * last_dir[2] < OV_CUT_TURN ||
++        PortViewBehind() != 0)
++    {
++        turn_yaw = turn_pitch = 0.0f;
++    }
++    for (i = 0; i < 3; i++)
++    {
++        last_pos[i] = eye[i];
++        last_dir[i] = dir[i];
++    }
++
++    {
++        const float fov  = gra3dcamGetFov();
++        const float near_fov = PortViewFov(fov);
++        const float zoom = tanf(fov * 0.5f) / tanf(near_fov * 0.5f);
++        const float roll = gra3dcamGetRoll();
++
++        const float was_yaw   = turn_yaw;
++        const float was_pitch = turn_pitch;
++        const int   dragged   = PortViewDrag(&drag_yaw, &drag_pitch);
++
++        if (dragged != 0)
++        {
++            turn_yaw   = TpClamp(turn_yaw + drag_yaw / zoom, -OV_YAW_MAX, OV_YAW_MAX);
++            turn_pitch = TpClamp(turn_pitch + drag_pitch / zoom, -OV_PITCH_MAX, OV_PITCH_MAX);
++        }
++
++        if (PortViewHeight() != 0.0f || dragged != 0)
++        {
++            MioPan_SceneryGather();
++        }
++        lift = TpLift(eye);
++        if (lift == 0.0f && fabsf(zoom - 1.0f) < 0.001f && turn_yaw == 0.0f && turn_pitch == 0.0f)
++        {
++            return;                             /* the shot as it is */
++        }
++
++        yaw   = atan2f(dir[0], dir[2]);
++        pitch = atan2f(-dir[1], sqrtf(dir[0] * dir[0] + dir[2] * dir[2]));
++        if (OvTangents(eye, yaw, pitch, at, &tx, &ty) != 0)
++        {
++            const float want_x = tx / zoom;
++            const float want_y = ty / zoom;
++
++            eye[1] -= lift;
++            for (i = 0; i < 6 && OvTangents(eye, yaw, pitch, at, &tx, &ty) != 0; i++)
++            {
++                yaw   += atanf(tx) - atanf(want_x);
++                pitch  = TpClamp(pitch + atanf(ty) - atanf(want_y), TP_RAD(-85.0f), TP_RAD(85.0f));
++            }
++        }
++        else
++        {
++            eye[1] -= lift;
++        }
++        if (dragged != 0)
++        {
++            const float half = near_fov * 0.4f;
++
++            /* As much of the finger's move as shows a room; always back towards the angle's own. */
++            if (fabsf(turn_yaw) > fabsf(was_yaw) || fabsf(turn_pitch) > fabsf(was_pitch))
++            {
++                for (i = 0; i < 4 && OvMayLook(eye, yaw, pitch, turn_yaw, turn_pitch, half) == 0; i++)
++                {
++                    turn_yaw   = i == 3 ? was_yaw : (turn_yaw + was_yaw) * 0.5f;
++                    turn_pitch = i == 3 ? was_pitch : (turn_pitch + was_pitch) * 0.5f;
++                }
++            }
++        }
++        yaw  += turn_yaw;
++        pitch = TpClamp(pitch + turn_pitch, TP_RAD(-85.0f), TP_RAD(85.0f));
++
++        target[0] = eye[0] + sinf(yaw) * cosf(pitch) * TP_LOOK_DISTANCE;
++        target[1] = eye[1] - sinf(pitch) * TP_LOOK_DISTANCE;
++        target[2] = eye[2] + cosf(yaw) * cosf(pitch) * TP_LOOK_DISTANCE;
++        eye[3]    = 1.0f;
++        target[3] = 1.0f;
++
++        tp_game_camera      = *gra3dGetCamera();        /* ThirdPersonCameraRestore() */
++        tp_game_camera_held = 1;
++        gra3dcamSetPosition(eye);
++        gra3dcamSetTarget(target, 1);
++        if (roll != 0.0f)
++        {
++            gra3dcamSetRoll(roll);
++        }
++        gra3dcamSetFov(near_fov);
++        gra3dApplyCamera(NULL, 1);
++    }
++}
++
++/* --------------------------------------------------------------------------
++ *  PORT 3DS: the frozen photo view.  one_Story_Normal() (ingame.c) does nothing
++ *  but draw while it lasts, so the camera is free: it starts from the one that
++ *  was up, and that one is put back before the game goes on.
++ * ------------------------------------------------------------------------ */
++#define FV_LEASH 4000.0f                /* how far from her, across the floor */
++
++extern "C" void PortFreezeMove(float *forward, float *right);
++extern "C" int  PortFreezeAgain(void);
++
++static GRA3DCAMERA fv_camera;
++static int         fv_on;
++static float       fv_eye[3];
++static float       fv_yaw;
++static float       fv_pitch;
++static float       fv_fov;
++static float       fv_roll;
++
++static void FvStart(void)
++{
++    int   i;
++    float dir[3];
++
++    for (i = 0; i < 3; i++)
++    {
++        fv_eye[i] = gra3dcamGetPosition()[i];
++        dir[i]    = gra3dcamGetDirection()[i];
++    }
++    fv_yaw   = atan2f(dir[0], dir[2]);
++    fv_pitch = atan2f(-dir[1], sqrtf(dir[0] * dir[0] + dir[2] * dir[2]));
++    fv_fov   = gra3dcamGetFov();
++    fv_roll  = gra3dcamGetRoll();
++}
++
++int FrozenCameraOn(void)
++{
++    return fv_on;
++}
++
++void FrozenCameraBegin(void)
++{
++    fv_camera = *gra3dGetCamera();
++    fv_on     = 1;
++    FvStart();
++}
++
++void FrozenCameraEnd(void)
++{
++    if (fv_on != 0)
++    {
++        *gra3dGetCamera() = fv_camera;
++        gra3dApplyCamera(NULL, 1);
++    }
++    fv_on = 0;
++}
++
++void FrozenCameraCtrl(void)
++{
++    const float *her = plyr_wrk.cmn_wrk.mbox.pos;
++    float        eye[4];
++    float        target[4];
++    float        yaw;
++    float        pitch;
++    float        forward;
++    float        right;
++    float        away;
++    float        fov;
++    float        slow;
++
++    if (PortFreezeAgain() != 0)
++    {
++        *gra3dGetCamera() = fv_camera;
++        FvStart();
++    }
++
++    fov  = PortViewFov(fv_fov);
++    slow = tanf(fov * 0.5f) / tanf(fv_fov * 0.5f);
++    TpStickLook(&yaw, &pitch);
++    fv_yaw   += yaw * slow;
++    fv_pitch += pitch * slow;
++    if (PortViewDrag(&yaw, &pitch) != 0)
++    {
++        fv_yaw   += yaw * slow;
++        fv_pitch += pitch * slow;
++    }
++    RotLimitChk(&fv_yaw);
++    fv_pitch = TpClamp(fv_pitch, TP_RAD(-85.0f), TP_RAD(85.0f));
++
++    PortFreezeMove(&forward, &right);
++    fv_eye[0] += sinf(fv_yaw) * forward + cosf(fv_yaw) * right;
++    fv_eye[2] += cosf(fv_yaw) * forward - sinf(fv_yaw) * right;
++    away = sqrtf((fv_eye[0] - her[0]) * (fv_eye[0] - her[0]) + (fv_eye[2] - her[2]) * (fv_eye[2] - her[2]));
++    if ((forward != 0.0f || right != 0.0f) && away > FV_LEASH)
++    {
++        fv_eye[0] = her[0] + (fv_eye[0] - her[0]) * FV_LEASH / away;
++        fv_eye[2] = her[2] + (fv_eye[2] - her[2]) * FV_LEASH / away;
++    }
++
++    eye[0]    = fv_eye[0];
++    eye[1]    = fv_eye[1] - PortViewHeight();
++    eye[2]    = fv_eye[2];
++    eye[3]    = 1.0f;
++    target[0] = eye[0] + sinf(fv_yaw) * cosf(fv_pitch) * TP_LOOK_DISTANCE;
++    target[1] = eye[1] - sinf(fv_pitch) * TP_LOOK_DISTANCE;
++    target[2] = eye[2] + cosf(fv_yaw) * cosf(fv_pitch) * TP_LOOK_DISTANCE;
++    target[3] = 1.0f;
++    gra3dcamSetPosition(eye);
++    gra3dcamSetTarget(target, 1);
++    if (fv_roll != 0.0f)
++    {
++        gra3dcamSetRoll(fv_roll);
++    }
++    gra3dcamSetFov(fov);
++    gra3dApplyCamera(NULL, 1);
++}
+diff --git a/zero_rom/zero2np/src/ingame/camera/third_person_camera.h b/zero_rom/zero2np/src/ingame/camera/third_person_camera.h
+index 335f3ff..c503e8c 100644
+--- a/zero_rom/zero2np/src/ingame/camera/third_person_camera.h
++++ b/zero_rom/zero2np/src/ingame/camera/third_person_camera.h
+@@ -47,4 +47,14 @@ void  ThirdPersonCameraRestore(void);
+ void  ThirdPersonCameraCtrl(int may_take);
+ void  ThirdPersonCameraYield(void);
+ 
++/* PORT 3DS: with neither of the new views up, the game's angle zoomed, raised, and turned.
++ * ThirdPersonCameraRestore() takes it off again. */
++void  OriginalCameraCtrl(int may_take);
++
++/* PORT 3DS: the frozen photo view's free camera. */
++int   FrozenCameraOn(void);
++void  FrozenCameraBegin(void);
++void  FrozenCameraEnd(void);
++void  FrozenCameraCtrl(void);
++
+ #endif /* _INGAME_CAMERA_THIRD_PERSON_CAMERA_H */
 diff --git a/zero_rom/zero2np/src/ingame/enemy/enemy.c b/zero_rom/zero2np/src/ingame/enemy/enemy.c
 index b10fed0..37eb880 100644
 --- a/zero_rom/zero2np/src/ingame/enemy/enemy.c
@@ -1086,10 +1612,85 @@ index b10fed0..37eb880 100644
  
          gra3dLightEnablePop();                                          /* 2398 */
 diff --git a/zero_rom/zero2np/src/ingame/ingame.c b/zero_rom/zero2np/src/ingame/ingame.c
-index b4e2cf9..2a641cc 100644
+index b4e2cf9..cdaef0f 100644
 --- a/zero_rom/zero2np/src/ingame/ingame.c
 +++ b/zero_rom/zero2np/src/ingame/ingame.c
-@@ -720,6 +720,17 @@ GPHASE_ENUM one_Story_Normal(GPHASE_ENUM dummy)
+@@ -657,6 +657,11 @@ void IngameDrawSub(void)
+     EffectControl(7);                                                   /* 811 */
+     BrightnessAdjustmentFilterDraw();                                   /* 814 */
+     EffectControl(8);                                                   /* 816 */
++    if (FrozenCameraOn() != 0)          /* PORT 3DS: the photo view has no display on it */
++    {
++        FadeMain();
++        return;
++    }
+     m_plyr_camera.Draw();                                               /* 819 */
+     FadeMain();                                                         /* 821 */
+     CallVibrate();                                                      /* 823 */
+@@ -665,8 +670,50 @@ void IngameDrawSub(void)
+     ScreenSaverDraw();                                                  /* 830 */
+ }                                                                       /* 832 */
+ 
++/* PORT 3DS: the frozen photo view (port/main_3ds.cpp has its buttons, and
++ * camera/third_person_camera.c its camera).  Non-zero when this step was only drawn. */
++extern "C" int  PortFreezeWanted(void);
++extern "C" void PortFreezeIs(int on);
++void IngameLoopSEPause(void);
++void IngameLoopSERestart(void);
++
++static int StoryFrozenStep(void)
++{
++    const int want = PortFreezeWanted();
++
++    if (want == 0 && FrozenCameraOn() == 0)
++    {
++        return 0;
++    }
++    if (FrozenCameraOn() == 0)
++    {
++        IngameLoopSEPause();
++        StreamAutoAllPause();
++        SndBufAllPause();
++        FrozenCameraBegin();
++        PortFreezeIs(1);
++    }
++    if (want != 0)
++    {
++        FrozenCameraCtrl();
++        IgEffectMain();
++        IngameDrawSub();
++        return 1;
++    }
++    FrozenCameraEnd();
++    PortFreezeIs(0);
++    StreamAutoAllRestart();
++    SndBufAllRestart();
++    IngameLoopSERestart();
++    IgEffectMain();
++    IngameDrawSub();
++    return 1;                           /* the button that ended it is not the game's */
++}
++
+ void init_Story_Normal(void)
+ {
++    FrozenCameraEnd();                  /* PORT 3DS: the title button, while frozen */
++    PortFreezeIs(0);
+     StreamAutoAllRestart();                                             /* 841 */
+     SndBufAllRestart();                                                 /* 842 */
+ }
+@@ -677,6 +724,11 @@ void end_Story_Normal(void)
+ 
+ GPHASE_ENUM one_Story_Normal(GPHASE_ENUM dummy)
+ {
++    if (StoryFrozenStep() != 0)                                         /* PORT 3DS */
++    {
++        return GPHASE_CONTINUE;
++    }
++
+     movie_projecterWork();                                              /* 849 */
+ 
+     if (DebugCameraMenu.CameraDebugON == 0)                             /* 853 */
+@@ -720,6 +772,17 @@ GPHASE_ENUM one_Story_Normal(GPHASE_ENUM dummy)
          iPauseLockTimer = 10;                                           /* 913 */
      }
  
@@ -1107,7 +1708,7 @@ index b4e2cf9..2a641cc 100644
      ret = InFinderMode();                                               /* 918 */
      if (u_int free_size; (((ret == 0) && (ret = ingame_wrk.MenuIsLocked(), ret == 0)) &&
                            (*paddat[5] == 1)) &&
-@@ -1080,6 +1091,11 @@ GPHASE_ENUM one_Story_Debug_Cam(GPHASE_ENUM dummy)
+@@ -1080,6 +1143,11 @@ GPHASE_ENUM one_Story_Debug_Cam(GPHASE_ENUM dummy)
      return GPHASE_CONTINUE;                                             /* 1395 */
  }
  
@@ -1802,6 +2403,20 @@ index 0f858cf..147b5c2 100644
 +    }
 +}
 +#endif
+diff --git a/zero_rom/zero2np/src/ingame/plyr/plyr_mdl.c b/zero_rom/zero2np/src/ingame/plyr/plyr_mdl.c
+index f57ad9a..5e5c666 100644
+--- a/zero_rom/zero2np/src/ingame/plyr/plyr_mdl.c
++++ b/zero_rom/zero2np/src/ingame/plyr/plyr_mdl.c
+@@ -799,7 +799,8 @@ void DrawGirl(void)
+     /* PORT: the first-person view is her own eye, inside her head.  Her
+      * shadow, drawn apart from this, stays on the floor.  Over her shoulder
+      * she goes when a wall has pushed the camera up against her. */
+-    if (FirstPersonViewActive() != 0 || ThirdPersonHidesPlayer() != 0)
++    if (FrozenCameraOn() == 0 &&                /* PORT 3DS: the photo view */
++        (FirstPersonViewActive() != 0 || ThirdPersonHidesPlayer() != 0))
+     {
+         return;
+     }
 diff --git a/zero_rom/zero2np/src/main/main.c b/zero_rom/zero2np/src/main/main.c
 index 117eae3..423ce73 100644
 --- a/zero_rom/zero2np/src/main/main.c
@@ -3529,6 +4144,74 @@ index 7ba4ba8..00c5ac6 100644
  };
  
  struct MioPanLightState
+diff --git a/zero_rom/zero2np/src/miopan/rendering/miopan_scenery.cpp b/zero_rom/zero2np/src/miopan/rendering/miopan_scenery.cpp
+index b02b465..8ff15df 100644
+--- a/zero_rom/zero2np/src/miopan/rendering/miopan_scenery.cpp
++++ b/zero_rom/zero2np/src/miopan/rendering/miopan_scenery.cpp
+@@ -237,7 +237,8 @@ bool CrossesBox(const float from[3], const float dir[3], float length,
+ }
+ 
+ /* The nearest triangle, either face, along p + d * t for t in [0, best). */
+-float CastMesh(const Mesh &mesh, const float p[3], const float d[3], float best)
++/* PORT 3DS: `side` 0 meets both sides of a triangle, 1 or -1 only the one that is drawn. */
++float CastMesh(const Mesh &mesh, const float p[3], const float d[3], float best, float side = 0.0f)
+ {
+     const float *end = mesh.tris.data() + mesh.tris.size();
+     for (const float *t = mesh.tris.data(); t != end; t += 9)
+@@ -248,7 +249,7 @@ float CastMesh(const Mesh &mesh, const float p[3], const float d[3], float best)
+                             d[2] * e2[0] - d[0] * e2[2],
+                             d[0] * e2[1] - d[1] * e2[0]};
+         const float a = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+-        if (std::fabs(a) < 1.0e-12f)
++        if (std::fabs(a) < 1.0e-12f || a * side < 0.0f)
+         {
+             continue;
+         }
+@@ -301,6 +302,30 @@ void MioPan_SceneryGather(void)
+     MapPutForEachModel(AddPlaced, nullptr);
+ }
+ 
++/* PORT 3DS: how far one ray gets before something that would be seen from there.  The game's own
++ * cameras stand behind walls that are drawn from the other side only. */
++float MioPan_ScenerySeen(const float from[3], const float dir[3], float length)
++{
++    float best = length;
++    for (const Piece &piece : g_pieces)
++    {
++        if (!CrossesBox(from, dir, best, piece.wmin, piece.wmax, 0.0f))
++        {
++            continue;
++        }
++        const float (*m)[4] = piece.m;
++        const float det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
++                          m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
++                          m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
++        float local_dir[3];
++        float local_start[3];
++        ToLocal(piece, dir, false, local_dir);
++        ToLocal(piece, from, true, local_start);
++        best = CastMesh(*piece.mesh, local_start, local_dir, best, det < 0.0f ? -1.0f : 1.0f);
++    }
++    return best;
++}
++
+ float MioPan_SceneryCast(const float from[3], const float dir[3], float length,
+                          float radius, float thin)
+ {
+diff --git a/zero_rom/zero2np/src/miopan/rendering/miopan_scenery.h b/zero_rom/zero2np/src/miopan/rendering/miopan_scenery.h
+index 8d4a9e7..d0720f1 100644
+--- a/zero_rom/zero2np/src/miopan/rendering/miopan_scenery.h
++++ b/zero_rom/zero2np/src/miopan/rendering/miopan_scenery.h
+@@ -30,6 +30,9 @@ void MioPan_SceneryGather(void);
+ float MioPan_SceneryCast(const float from[3], const float dir[3], float length,
+                          float radius, float thin);
+ 
++/* PORT 3DS: one ray, and only the sides of the scenery that are drawn. */
++float MioPan_ScenerySeen(const float from[3], const float dir[3], float length);
++
+ /* The model at `owner` is about to be something else. */
+ void MioPan_SceneryForget(const SGDFILEHEADER *owner);
+ 
 diff --git a/zero_rom/zero2np/src/outgame/autoload.c b/zero_rom/zero2np/src/outgame/autoload.c
 index 6d19c7e..72bd2f0 100644
 --- a/zero_rom/zero2np/src/outgame/autoload.c

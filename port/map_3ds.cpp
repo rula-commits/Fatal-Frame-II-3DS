@@ -539,6 +539,15 @@ extern "C" const char *PortTitleBlocked(void)
     return GPhaseIsActive(GID_STORY_MAIN) ? nullptr : "Only during the story.";
 }
 
+/* The photo view. */
+extern "C" const char *PortFreezeBlocked(void)
+{
+    if (!GPhaseIsActive(GID_STORY_NORMAL) || !GPhaseIsSettled()) return "Only during play.";
+    /* The Camera Obscura on its way up or down; held up, it freezes too: some ghosts show only then. */
+    if (plyr_wrk.cmn_wrk.mode == 5 || plyr_wrk.cmn_wrk.mode == 7) return "Not just now: try again.";
+    return nullptr;
+}
+
 extern "C" const char *PortSaveHere(void)
 {
     if (!GPhaseIsActive(GID_STORY_NORMAL) || !GPhaseIsSettled()) return "Only while walking around.";

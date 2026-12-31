@@ -155,8 +155,7 @@ void DrawCoreStop(void)
     s_on = 0;
     __atomic_store_n(&s_quit, 1, __ATOMIC_SEQ_CST);
     LightEvent_Signal(&s_work);
-    threadJoin(s_thread, 500000000ull);
-    threadFree(s_thread);
+    if (R_SUCCEEDED(threadJoin(s_thread, 2000000000ull))) threadFree(s_thread); /* else it still runs */
     s_thread = NULL;
     aptUnhook(&s_hook);
 }

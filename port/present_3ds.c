@@ -197,7 +197,6 @@ void PresentStop(void)
     if (s_thread == NULL) return;
     __atomic_store_n(&s_quit, 1, __ATOMIC_RELEASE);
     LightEvent_Signal(&s_drawn);
-    threadJoin(s_thread, 200000000ull);
-    threadFree(s_thread);
+    if (R_SUCCEEDED(threadJoin(s_thread, 1000000000ull))) threadFree(s_thread); /* else it still runs */
     s_thread = NULL;
 }

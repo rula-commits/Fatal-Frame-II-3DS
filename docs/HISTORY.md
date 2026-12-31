@@ -153,6 +153,47 @@ Beside the number on the settings page. The first tap asks, a second within five
 TITLE goes the way of the game's own reset buttons (CheckSoftReset in main.c) and waits while the
 game has that locked. QUIT is START+SELECT.
 
+## Test 37: the camera page
+MioPan has a camera behind Mio and one at her eyes, off by default. The bottom screen now has a page
+for them (`port/main_3ds.cpp`, "the camera page"): three view buttons, a zoom of 0.75 to 3 times by
+the angle of view, a pad to look round with, and a button that brings the view behind her or level.
+The choice is kept in `camera.txt`. Zoom on the original angles, and a frozen photo view, are next.
+
+## Test 38: height, the 3D slider, and leaving safely
+The camera page has a height slider (450 down to 700 up, stopped by floor and ceiling), and the 3D
+slider zooms from 1 to 3 times while it is moved.
+
+A crash was reported on leaving. libctru's way out (`__libctru_exit`) unmaps the heap before the
+process ends, and its GSP thread, woken by every refresh of the screen, has its stack there. We now
+wait for the chip, end the services, tell the HOME Menu, and end the process with nothing unmapped.
+Threads that did not stop in time are no longer freed. The log of the session before is kept as
+`log_previous.txt`.
+
+## Test 39: the original angles zoom, turn, and rise
+`OriginalCameraCtrl` (third_person_camera.c) runs after the game has placed its own camera, and
+`ThirdPersonCameraRestore` takes the change off before the game's camera runs again. Events, doors,
+and the raised Camera Obscura are left alone.
+
+- **Zoom and height** keep Mio at the place in the picture the angle gave her. Both stay across cuts.
+- **Turn:** up to 70 degrees across and 35 up or down, given up when the game cuts (the camera moved
+  over 250 units or turned over 14 degrees in one step).
+- **Where a turn stops:** the game's cameras stand inside or behind walls that are drawn from the
+  other side only, so an ordinary ray hits those first. `MioPan_ScenerySeen` counts drawn sides only.
+  A turn stops before a wall nearer than 900 units, or where there is no wall at all.
+- **Emulator:** Azahar shows only the left half of the 800-wide picture. Turn WIDE off to judge a view.
+
+## Test 40: the photo view
+`StoryFrozenStep` (ingame.c) replaces the whole step of `one_Story_Normal` while the view is on: only
+the effects and the drawing run, without the display, with sounds and streams paused as in the menu.
+The camera (`FrozenCamera*`, third_person_camera.c) starts from the one that was up, which is put
+back at the end. It goes through walls, up to 4000 units from Mio.
+
+It also works with the Camera Obscura raised, since some ghosts show only then. The whole touch
+screen aims at that moment, so only FREEZE on the camera page is let through; open the page first.
+
+`SavePhoto` (main_3ds.cpp) writes the newest finished picture as a BMP: 640x480 when the wide picture
+is on (each line twice), else 320x240.
+
 ## Icon and banner of your own
 `FF2_ICON=square.png FF2_BANNER=wide.png` with `cia/make_cia.py` puts your own pictures on the icon and the top screen.
 Do not release one made from the game's art.
