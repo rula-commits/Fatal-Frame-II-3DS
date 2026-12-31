@@ -5,7 +5,7 @@ It is a fan project, made for use with your own disc. **No game data is included
 
 **Status: early test version.** The game has been played on a real console from the start into chapter 2, with a
 ghost fight. Nobody has finished it on a console yet. Expect glitches and crashes, and save often.
-The newest build, test 55, has run in an emulator but not on a console yet. Test 54, which differs in how Auto chooses the picture width, has run on a console for a short time.
+The newest build, test 56, has run in an emulator but not on a console yet. Test 54 has run on a console for a short time.
 
 ## What works
 - The game on the top screen, and a drawn menu with the floor map on the bottom screen
@@ -56,7 +56,6 @@ Picture on Auto shows 800 columns where the console can keep up, and 400 where t
 - Chapter 3 and later have not been played on a console.
 - In some rooms a black rectangle stands where a door should be. The cause is not known; it was not seen again in test 43.
 - The picture rate moves between 10 and 30 a second. A heavy hall with candles runs at 27 to 28 with shadows on, at 400 columns (test 54 on a console); at 800 it is 15 there. In the test 44 log, large outdoor places ran at 15. The game itself runs at its normal speed.
-- The title screen's Load Game page is slow, a few steps a second in an emulator.
 - Furniture casts no shadows. If the game stops while the first shadows are drawn, the next start leaves them off.
 - Test 41 stopped once while a ghost had hold of the player. A likely cause is fixed, but not proven. If the picture stops for more than ten seconds, hold START+SELECT to leave, and send `stuck.txt` and `log.txt` from the `fatalframe2` folder.
 - Rooms were made for fixed angles: from any other place some walls or ceilings can be missing or black.

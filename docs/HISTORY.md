@@ -401,3 +401,17 @@ fell to 15.
   or less after switching. Also with the screen standing still for 0.4 s now and then, and with lost signals from the chip.
 - Found on the way: the title's Load Game page takes the game core some 260 ms a step in the emulator. It sends all its pictures again
   several times a step and reads the save folder each time. It was so before too (test 52). Not changed yet.
+
+## Test 56: quick menus, and time won in the rooms
+All measured in an emulator.
+
+- **The title's Load Game page** made 3.8 steps a second and makes 28 now. It sends all its pictures five times a step, and every block of
+  graphics memory was asked each time whether it was as before. Now each page of 8 KB keeps the number of the change that last touched it,
+  and a picture sent again is known by that. The item, memo, radio and loading pages send theirs the same way.
+- **The save folder** was read from the card in every step of that page. The list is kept until something is written there.
+- **In the hall with the candles** the same shortcut saves the game core 2 ms a picture, and the colours of the rooms half a millisecond
+  more: a quarter of them is looked at in each picture, another quarter each time. 26.5 ms before, 24.0 now. With the processor at 80%
+  and a made-up chip time of 25 ms: 29.6 to 29.9 pictures a second with shadows, where test 54 had 28.
+- Checked: 140,000 pictures sent again and 5,000 looked up on a full tour, none taken for the same by mistake; folders and files made, written over
+  and deleted, and every list compared with a fresh one. Saving through the game's own page could not be tried in the emulator: some of
+  its files are missing from the copy used there.

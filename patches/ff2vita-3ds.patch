@@ -2910,7 +2910,7 @@ index 117eae3..423ce73 100644
      {
          if ((soft_reset_disable == 0) &&
 diff --git a/zero_rom/zero2np/src/miopan/gs/miopan_gs.cpp b/zero_rom/zero2np/src/miopan/gs/miopan_gs.cpp
-index c552a4e..fe154dc 100644
+index c552a4e..0f7f2f5 100644
 --- a/zero_rom/zero2np/src/miopan/gs/miopan_gs.cpp
 +++ b/zero_rom/zero2np/src/miopan/gs/miopan_gs.cpp
 @@ -12,7 +12,7 @@ extern int g_vitaOpt7;
@@ -2922,7 +2922,87 @@ index c552a4e..fe154dc 100644
  #include <arm_neon.h>
  #endif
  
-@@ -1684,7 +1684,7 @@ uint64_t ContentKey(uint64_t hash, int size)
+@@ -156,6 +156,9 @@ static void *g_upload_observer_user = nullptr;
+ 
+ static uint64_t NowNs()
+ {
++#ifdef __3DS__
++    return 0; /* a system call and a long division, twice for every picture sent */
++#endif
+     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+         .count();
+@@ -1198,6 +1201,7 @@ bool UploadCoverage::Covers(const sceGsTex0 &tex0) const
+  * MioPan_GsSetByReference(0) is the A/B: every transfer rearranged into GS
+  * memory as it arrives, and every read from there, as before.
+  */
++void VitaLog(const char *fmt, ...); /* port/main_3ds.cpp */
+ namespace
+ {
+ using MioPan::GS::BlockCell;
+@@ -1244,7 +1248,30 @@ struct GsCell
+     bool full;          /* writes every nibble of the block */
+ };
+ 
+-using GsFootprint = std::vector<GsCell>;
++/* GS memory by pages of 8 KB: the number of the change that last touched each.  Asking
++ * every block of a menu's pictures whether it is as it was took most of a step on a page
++ * that sends them all five times over (the title's Load Game page). */
++constexpr int kPages = (int)(MioPan::GS::kGsBlockCount / 32);
++uint32_t g_page_changed[kPages + 1];
++uint32_t g_change;
++
++struct GsFootprint : std::vector<GsCell>
++{
++    std::vector<uint16_t> pages;
++    mutable uint64_t      ok_id = 0; /* every block was this transfer's */
++    mutable uint32_t      ok_at = 0; /* after this change */
++    bool Untouched(uint32_t since) const
++    {
++        for (const uint16_t page : pages)
++        {
++            if (g_page_changed[page] > since)
++            {
++                return false;
++            }
++        }
++        return true;
++    }
++};
+ 
+ /* Bytes a transfer sent, shared by every transfer that sent the same ones. */
+ struct GsContent
+@@ -1347,6 +1374,17 @@ std::shared_ptr<const GsFootprint> FootprintOf(const GsRect &rect)
+         }
+     }
+ 
++    for (const GsCell &cell : *footprint)
++    {
++        const uint16_t page = cell.block < 0 ? (uint16_t)kPages : (uint16_t)(cell.block / 32);
++        if (footprint->pages.empty() || footprint->pages.back() != page)
++        {
++            footprint->pages.push_back(page);
++        }
++    }
++    std::sort(footprint->pages.begin(), footprint->pages.end());
++    footprint->pages.erase(std::unique(footprint->pages.begin(), footprint->pages.end()), footprint->pages.end());
++
+     /* Deferred transfers hold their footprints themselves, so dropping the
+      * cache costs only rebuilding what is still sent. */
+     if (g_footprint_cells + footprint->size() > kFootprintCellLimit)
+@@ -1670,6 +1708,11 @@ void ForgetWriters()
+     {
+         state = GsBlock{0, 0, -1, false};
+     }
++    g_change++;
++    for (uint32_t &page : g_page_changed)
++    {
++        page = g_change;
++    }
+     g_deferred.clear();
+     g_deferred_free.clear();
+     g_deferred_by_id.clear();
+@@ -1684,7 +1727,7 @@ uint64_t ContentKey(uint64_t hash, int size)
      return hash ^ ((uint64_t)(uint32_t)size * 0x9e3779b97f4a7c15ull);
  }
  
@@ -2931,7 +3011,7 @@ index c552a4e..fe154dc 100644
  /* memcmp() == 0 in NEON with preloads: most transfers repeat the last one, and
   * the C library's loop waits for memory at every cache line. */
  bool SameBytes(const unsigned char *a, const unsigned char *b, size_t n)
-@@ -1737,6 +1737,30 @@ bool SamePicture(const unsigned char *a, const unsigned char *b, size_t n, unsig
+@@ -1737,6 +1780,30 @@ bool SamePicture(const unsigned char *a, const unsigned char *b, size_t n, unsig
  }
  #endif
  
@@ -2962,7 +3042,7 @@ index c552a4e..fe154dc 100644
  GsContent *ContentOf(const unsigned char *image, int size)
  {
      const auto hint = g_source_hints.find(image);
-@@ -1744,7 +1768,7 @@ GsContent *ContentOf(const unsigned char *image, int size)
+@@ -1744,7 +1811,7 @@ GsContent *ContentOf(const unsigned char *image, int size)
      {
          const auto found = g_contents.find(hint->second.key);
          if (found != g_contents.end() &&
@@ -2971,7 +3051,60 @@ index c552a4e..fe154dc 100644
              SamePicture(found->second->bytes.data(), image, (size_t)size,
                          (unsigned)g_content_frame))
  #else
-@@ -2153,7 +2177,11 @@ struct IdentityHash
+@@ -1984,6 +2051,22 @@ bool UploadByReference(const sceGsLoadImage &load, const unsigned char *image)
+     const GsCell *cells = footprint->data();
+     const int count = (int)footprint->size();
+ 
++    if (footprint->ok_id == id && footprint->Untouched(footprint->ok_at))
++    {
++#ifdef GS_VERIFY
++        static unsigned n, bad;
++        bool same = true;
++        for (int i = 0; i < count; i++)
++        {
++            if (cells[i].block >= 0 && (blocks[cells[i].block].writer != id || blocks[cells[i].block].cell != i)) same = false;
++        }
++        if (!same) bad++;
++        if (++n % 20000 == 0) VitaLog("verify: %u sendings known, %u wrong", n, bad);
++#endif
++        g_gs_frame_metrics.unchanged_count++;
++        return false;
++    }
++
+     bool unchanged = true;
+     for (int i = 0; i < count && unchanged; i++)
+     {
+@@ -1995,9 +2078,12 @@ bool UploadByReference(const sceGsLoadImage &load, const unsigned char *image)
+     }
+     if (unchanged)
+     {
++        footprint->ok_id = id;
++        footprint->ok_at = g_change;
+         g_gs_frame_metrics.unchanged_count++;
+         return false;
+     }
++    g_change++;
+ 
+     int owner = -1;
+     for (int i = 0; i < count; i++)
+@@ -2029,10 +2115,16 @@ bool UploadByReference(const sceGsLoadImage &load, const unsigned char *image)
+             Materialize(cell.block);
+             WriteRect(rect, image, cell.x0, cell.y0, cell.x1, cell.y1);
+         }
++        if (!cell.full || state.writer != id || state.cell != i || !state.full)
++        {
++            g_page_changed[cell.block / 32] = g_change;
++        }
+         state.writer = id;
+         state.cell = i;
+         state.full = cell.full;
+     }
++    footprint->ok_id = id;
++    footprint->ok_at = g_change;
+     return true;
+ }
+ 
+@@ -2153,8 +2245,36 @@ struct IdentityHash
  uint64_t TextureIdentity(const sceGsTex0 *tex0)
  {
  #ifdef __vita__
@@ -2981,8 +3114,50 @@ index c552a4e..fe154dc 100644
      if (g_vitaOpt7)
 +#endif
      {
++        /* As found last time, if nothing in its pages has changed since. */
++        struct Known { uint64_t id; uint32_t at; std::shared_ptr<const GsFootprint> texels, clut; };
++        static std::unordered_map<uint64_t, Known> known;
++        uint64_t key;
++        std::memcpy(&key, tex0, sizeof(key));
++        const auto before = known.find(key);
++        if (before != known.end() && before->second.texels->Untouched(before->second.at) &&
++            (before->second.clut == nullptr || before->second.clut->Untouched(before->second.at)))
++        {
++#ifdef GS_VERIFY
++            IdentityHash v;
++            v.Rect(TextureRect(tex0));
++            if (IsIndexedPsm((int)tex0->PSM)) v.Rect(ClutRect(tex0));
++            uint32_t w[2];
++            std::memcpy(w, tex0, sizeof(w));
++            v.Add(w[0], w[1]);
++            v.Add(w[1], w[0]);
++            const uint64_t is = ((uint64_t)IdentityHash::Mix(v.a) << 32) | IdentityHash::Mix(v.b ^ v.a);
++            static unsigned n, bad;
++            if ((is != 0 ? is : 1) != before->second.id) bad++;
++            if (++n % 5000 == 0) VitaLog("verify: %u pictures known, %u wrong", n, bad);
++#endif
++            return before->second.id;
++        }
          IdentityHash h;
          h.Rect(TextureRect(tex0));
+         if (IsIndexedPsm((int)tex0->PSM))
+@@ -2166,6 +2286,16 @@ uint64_t TextureIdentity(const sceGsTex0 *tex0)
+         h.Add(value[0], value[1]);
+         h.Add(value[1], value[0]);
+         const uint64_t id = ((uint64_t)IdentityHash::Mix(h.a) << 32) | IdentityHash::Mix(h.b ^ h.a);
++        Known now = {id != 0 ? id : 1, g_change, FootprintOf(TextureRect(tex0)),
++                     IsIndexedPsm((int)tex0->PSM) ? FootprintOf(ClutRect(tex0)) : nullptr};
++        if (now.texels != nullptr && (now.clut != nullptr || !IsIndexedPsm((int)tex0->PSM)))
++        {
++            if (known.size() > 1024)
++            {
++                known.clear();
++            }
++            known[key] = std::move(now);
++        }
+         return id != 0 ? id : 1;
+     }
+ #endif
 diff --git a/zero_rom/zero2np/src/miopan/io/miopan_cdtable.cpp b/zero_rom/zero2np/src/miopan/io/miopan_cdtable.cpp
 index 475b3d9..6bce655 100644
 --- a/zero_rom/zero2np/src/miopan/io/miopan_cdtable.cpp
@@ -3879,7 +4054,7 @@ index e37fe69..d040231 100644
  }
  
 diff --git a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
-index 6798189..26fd651 100644
+index 6798189..4676460 100644
 --- a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
 +++ b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
 @@ -1,12 +1,20 @@
@@ -3976,7 +4151,7 @@ index 6798189..26fd651 100644
  
      /* Widen whichever positional types the shader is about to evaluate, past
       * the three lanes _SelectLightByType() left in the snapshot.  Anything the
-@@ -1876,6 +1919,16 @@ void AppendRuntimePreloadedMesh(unsigned int stream,
+@@ -1876,6 +1919,18 @@ void AppendRuntimePreloadedMesh(unsigned int stream,
   *  resident unit is the streamed unit by construction; all that changes is
   *  where its vertices live.
   * ======================================================================== */
@@ -3987,13 +4162,15 @@ index 6798189..26fd651 100644
 +{
 +    uint32_t mark = 0;
 +    std::vector<unsigned int> rgba8;
++    uint32_t part[4] = {};
++    int      turn = 0;
 +};
 +#endif
 +
  struct ResidentPresetUnit
  {
      /* The VUVN latched when this unit was decoded.  A walker that hands over
-@@ -1888,6 +1941,7 @@ struct ResidentPresetUnit
+@@ -1888,6 +1943,7 @@ struct ResidentPresetUnit
  #ifdef __vita__
      float bounds[6];            /* object space: min x y z, max x y z */
      PacketNote packet;
@@ -4001,7 +4178,7 @@ index 6798189..26fd651 100644
  #endif
  };
  
-@@ -2014,6 +2068,11 @@ inline UnitSlot &UnitSlotOf(const SGDPROCUNITHEADER *mesh)
+@@ -2014,6 +2070,11 @@ inline UnitSlot &UnitSlotOf(const SGDPROCUNITHEADER *mesh)
  }
  #endif
  
@@ -4013,7 +4190,7 @@ index 6798189..26fd651 100644
  void SweepIdleResidentModels(unsigned long long frame)
  {
      if (frame < s_resident_last_sweep + kResidentSweepInterval)
-@@ -2021,10 +2080,15 @@ void SweepIdleResidentModels(unsigned long long frame)
+@@ -2021,10 +2082,15 @@ void SweepIdleResidentModels(unsigned long long frame)
          return;
      }
      s_resident_last_sweep = frame;
@@ -4030,7 +4207,7 @@ index 6798189..26fd651 100644
          {
              MioPan_RendererReleaseResidentMesh(it->second.mesh);
              it = s_resident_models.erase(it);
-@@ -2050,6 +2114,9 @@ void SweepIdleResidentModels(unsigned long long frame)
+@@ -2050,6 +2116,9 @@ void SweepIdleResidentModels(unsigned long long frame)
              ++it;
          }
      }
@@ -4040,7 +4217,7 @@ index 6798189..26fd651 100644
  }
  
  /* The streamed path's normal, as EncodeMeshNormal() leaves it: unit length,
-@@ -2569,6 +2636,9 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
+@@ -2569,6 +2638,9 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
      ResidentPresetModel &model = RegisterResidentPresetModel(owner, frame);
  #ifdef __vita__
      UnitSlot &slot = UnitSlotOf(mesh);
@@ -4050,7 +4227,7 @@ index 6798189..26fd651 100644
      if (g_vitaOpt7 && slot.mesh == mesh && slot.generation == s_unit_generation &&
          slot.model == &model && slot.unit->vuvn == vuvn && model.mesh != 0)
      {
-@@ -2911,6 +2981,33 @@ Tim2Source &RegisterTim2Source(void *source, int kind)
+@@ -2911,6 +2983,33 @@ Tim2Source &RegisterTim2Source(void *source, int kind)
      return found->second;
  }
  
@@ -4084,7 +4261,7 @@ index 6798189..26fd651 100644
  void RetireTim2Source(const void *source)
  {
      const auto found = s_tim2_sources.find(source);
-@@ -3167,6 +3264,96 @@ void VerifyPacketNote(const SGDPROCUNITHEADER *mesh, const _SGDVUMESHCOLORDATA *
+@@ -3167,6 +3266,110 @@ void VerifyPacketNote(const SGDPROCUNITHEADER *mesh, const _SGDVUMESHCOLORDATA *
  }
  #endif
  
@@ -4102,13 +4279,8 @@ index 6798189..26fd651 100644
 +    struct Strip { const float *colours; int count; };
 +    static Strip strips[256];
 +    int      used = 0, vertex_offset = 0;
-+    uint32_t mark, alpha_bits;
++    uint32_t alpha_bits;
 +    memcpy(&alpha_bits, &pass.alpha, 4);
-+    auto mix = [&mark](uint32_t w) { mark = ((mark << 5 | mark >> 27) ^ w) * 0x9e3779b1u; };
-+    mark = 0x811c9dc5u;
-+    mix(alpha_bits);
-+    mix(pass.monotone ? 1u : 0u);
-+
 +    for (int i = 0; i < num_mesh && used < 256; i++)
 +    {
 +        _SGDVUMESHCOLORDATA *unpack =
@@ -4124,12 +4296,6 @@ index 6798189..26fd651 100644
 +            break;
 +        }
 +        VECTOR3 *colors = unpack->avColor;
-+        FixColors(colors, count);
-+        const uint32_t *words = (const uint32_t *)colors;
-+        for (int k = 0; k < count * 3; k++)
-+        {
-+            mix(words[k]);
-+        }
 +        strips[used].colours = (const float *)colors;
 +        strips[used].count = count;
 +        used++;
@@ -4146,9 +4312,34 @@ index 6798189..26fd651 100644
 +        unit.seed = std::make_shared<SeedColours>();
 +    }
 +    SeedColours &kept = *unit.seed;
-+    if (kept.mark != mark || kept.rgba8.size() != unit.vertex_count)
++    /* A quarter of the numbers a picture, another one each time: a room that is lit anew
++     * shows in every quarter, and the smallest change within four pictures.  All of them
++     * every time took the game core over a millisecond. */
++    const auto part = [&](int quarter) {
++        uint32_t m = 0x811c9dc5u ^ alpha_bits ^ (pass.monotone ? 0x5bd1e995u : 0u) ^ (uint32_t)used;
++        for (int s = 0; s < used; s++)
++        {
++            const uint32_t *words = (const uint32_t *)strips[s].colours;
++            const int       n = strips[s].count * 3;
++            for (int k = quarter; k < n; k += 4)
++            {
++                m = ((m << 5 | m >> 27) ^ words[k]) * 0x9e3779b1u;
++            }
++        }
++        return m;
++    };
++    const int turn = kept.turn;
++    kept.turn = (turn + 1) & 3;
++    if (kept.rgba8.size() != unit.vertex_count || kept.part[turn] != part(turn))
 +    {
-+        kept.mark = mark;
++        for (int s = 0; s < used; s++)
++        {
++            FixColors((VECTOR3 *)strips[s].colours, strips[s].count);
++        }
++        for (int q = 0; q < 4; q++)
++        {
++            kept.part[q] = part(q);
++        }
 +        kept.rgba8.resize(unit.vertex_count);
 +        uint8_t *out = (uint8_t *)kept.rgba8.data();
 +        const uint8_t alpha = MeshByte<510>(&pass.alpha);
@@ -4181,7 +4372,7 @@ index 6798189..26fd651 100644
  extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
                                               SGDPROCUNITHEADER *vuvn,
                                               SGDPROCUNITHEADER *mesh,
-@@ -3190,7 +3377,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3190,7 +3393,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
      int                   static_vertex_count;
      int                   fragment_terms;
      bool                  fragment_lighting;
@@ -4193,7 +4384,7 @@ index 6798189..26fd651 100644
  
      if (owner == nullptr || vuvn == nullptr || mesh == nullptr ||
          local_world == nullptr)
-@@ -3327,6 +3518,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3327,6 +3534,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
      /* A shadow receiver's pipeline takes neither the colours nor the lights,
       * so neither is built for one. */
      const bool receiver = MioPan_RendererShadowReceiverActive() != 0;
@@ -4212,7 +4403,7 @@ index 6798189..26fd651 100644
      fragment_terms =
          receiver ? 0 : BuildFragmentLightState(&fragment_lights, local_world);
      fragment_lighting = fragment_terms != 0;
-@@ -3397,6 +3600,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3397,6 +3616,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
                           fragment_lighting ? &fragment_lights : nullptr,
                           receiver);
  
@@ -4231,7 +4422,7 @@ index 6798189..26fd651 100644
      {
          /* For the colour walk only, as the kernel lights through it. */
          std::optional<HostWorldTransform> world;
-@@ -3633,7 +3848,454 @@ static bool DrawRuntimeMeshIndexed(const sceGsTex0 *tex0,
+@@ -3633,7 +3864,454 @@ static bool DrawRuntimeMeshIndexed(const sceGsTex0 *tex0,
      return true;
  }
  
@@ -4687,7 +4878,7 @@ index 6798189..26fd651 100644
  namespace
  {
  /* The vertices of one moving unit, to be copied into stream memory. */
-@@ -3998,7 +4660,11 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -3998,7 +4676,11 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      sceGsTex0             tex0_value;
      const sceGsTex0      *tex0;
      RUNTIME_VERTEX_COLORS &colors = s_mesh_decode_scratch.lighting;
@@ -4699,7 +4890,7 @@ index 6798189..26fd651 100644
      int                   mesh_type;
      int                   mesh_family;
      int                   num_mesh;
-@@ -4047,7 +4713,7 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4047,7 +4729,7 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      const MioPanLightState *fragment_lights_p =
          fragment_lighting ? &fragment_lights : nullptr;
  
@@ -4708,7 +4899,7 @@ index 6798189..26fd651 100644
      /* Unlit debug views and white meshes stay on the CPU path. */
      if (!fragment_lighting && !g_dbg_nolighting && !g_dbg_flatcolor && VitaLitEnabled() &&
          MioPan_RendererGetIndexedStreams())
-@@ -4068,6 +4734,22 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4068,6 +4750,22 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      }
  #endif
  
@@ -4731,7 +4922,7 @@ index 6798189..26fd651 100644
      if (mesh_family == 0x80 || mesh_family == 0x82)
      {
          BuildRuntimeVertexColors(
-@@ -4087,6 +4769,13 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4087,6 +4785,13 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
              fragment_lights_p);
      }
  
@@ -4745,7 +4936,7 @@ index 6798189..26fd651 100644
      if (DrawRuntimeMeshIndexed(tex0, bound_texture, vuvn, mesh, mesh_family,
                                 local_world, fragment_lights_p, post_positions,
                                 post_normals, colors))
-@@ -4424,6 +5113,30 @@ void MioPan_Graph3dDrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4424,6 +5129,30 @@ void MioPan_Graph3dDrawRuntimeMesh(SGDFILEHEADER *owner,
      DrawRuntimeMesh(owner, vuvn, mesh, local_world, nullptr, nullptr);
  }
  
@@ -5148,10 +5339,18 @@ index 243eadf..5757f05 100644
  
          /* The window is in the background and the game is paused: no field
 diff --git a/zero_rom/zero2np/src/sdk/libmc.cpp b/zero_rom/zero2np/src/sdk/libmc.cpp
-index 5828a01..0c9352b 100644
+index 5828a01..721267e 100644
 --- a/zero_rom/zero2np/src/sdk/libmc.cpp
 +++ b/zero_rom/zero2np/src/sdk/libmc.cpp
-@@ -110,6 +110,15 @@ std::string NormalizeName(const char *name)
+@@ -29,6 +29,7 @@
+  *      MemoryCardCheckEmpty() answers something meaningful.
+  * ======================================================================== */
+ 
++#include <map>
+ #include "libmc.h"
+ 
+ #include <filesystem>
+@@ -110,6 +111,15 @@ std::string NormalizeName(const char *name)
      return s;
  }
  
@@ -5167,7 +5366,7 @@ index 5828a01..0c9352b 100644
  int PostResult(int result)
  {
      sync_result  = result;
-@@ -180,6 +189,21 @@ int Clusters(std::uintmax_t bytes)
+@@ -180,6 +190,38 @@ int Clusters(std::uintmax_t bytes)
      return (int)((bytes + (MC_CLUSTER_SIZE - 1)) / MC_CLUSTER_SIZE);
  }
  
@@ -5177,6 +5376,23 @@ index 5828a01..0c9352b 100644
 +struct Entry { std::string name; bool dir; std::uintmax_t size; };
 +std::vector<Entry> List(const std::filesystem::path &dir);
 +#include "../../../../../port/dirlist_3ds.inc"
++
++/* The save and load pages ask for the same folders in every step, and each answer takes
++ * the card several milliseconds.  Nothing but this file writes there: a list holds until
++ * it does. */
++std::map<std::string, std::vector<Entry>> known_lists;
++int known_used[2][2] = {{-1, -1}, {-1, -1}};
++void CardChanged()
++{
++    known_lists.clear();
++    for (auto &port : known_used) port[0] = port[1] = -1;
++}
++const std::vector<Entry> &KnownList(const std::filesystem::path &dir)
++{
++    const std::string name = dir.string();
++    const auto it = known_lists.find(name);
++    return it != known_lists.end() ? it->second : known_lists[name] = List(dir);
++}
 +
 +int UsedClusters(const std::filesystem::path &root)
 +{
@@ -5189,7 +5405,7 @@ index 5828a01..0c9352b 100644
  int UsedClusters(const std::filesystem::path &root)
  {
      std::error_code ec;
-@@ -206,9 +230,16 @@ int UsedClusters(const std::filesystem::path &root)
+@@ -206,9 +248,16 @@ int UsedClusters(const std::filesystem::path &root)
  
      return used;
  }
@@ -5206,7 +5422,7 @@ index 5828a01..0c9352b 100644
  extern "C" {
  
  int sceMcInit(void)
-@@ -224,6 +255,17 @@ int sceMcInit(void)
+@@ -224,6 +273,20 @@ int sceMcInit(void)
          }
      }
  
@@ -5221,10 +5437,43 @@ index 5828a01..0c9352b 100644
 +        }
 +    }
 +#endif
++#ifdef __3DS__
++    CardChanged();
++#endif
      sync_pending = 0;
      sync_result  = sceMcResSucceed;
      init_done    = 1;
-@@ -323,7 +365,7 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
+@@ -269,9 +332,18 @@ int sceMcGetInfo(int port, int slot, int *type, int *free, int *format)
+     }
+ 
+     root = CardRoot(port, slot);
++#ifdef __3DS__
++    if (known_used[port][slot] < 0)
++    {
++        std::filesystem::create_directories(root, ec);
++        known_used[port][slot] = UsedClusters(root);
++    }
++    used = known_used[port][slot];
++#else
+     std::filesystem::create_directories(root, ec);
+ 
+     used = UsedClusters(root);
++#endif
+ 
+     if (type != 0)
+     {
+@@ -318,12 +390,18 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
+ 
+     std::memset(table, 0, (std::size_t)maxent * sizeof(sceMcTblGetDir));
+ 
++#ifdef __3DS__
++    /* A list that is known and has something in it needs no asking whether it is there. */
++    const auto seen = known_lists.find(dir.string());
++    if ((seen == known_lists.end() || seen->second.empty()) && !std::filesystem::is_directory(dir, ec))
++#else
+     if (!std::filesystem::is_directory(dir, ec))
++#endif
+     {
          /* A console says "no entry", which the game reads as "no save yet" and
           * answers by offering to make one.  An empty listing instead reads as a
           * directory with its files missing: "Game Data is corrupted". */
@@ -5233,12 +5482,12 @@ index 5828a01..0c9352b 100644
      }
  
      /* "." and ".." first -- the game indexes past them by position. */
-@@ -340,6 +382,21 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
+@@ -340,6 +418,21 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
          count++;
      }
  
 +#ifdef __3DS__
-+    for (const Entry &e : List(dir))
++    for (const Entry &e : KnownList(dir))
 +    {
 +        if (count >= maxent || e.name.size() >= sizeof(table[count].EntryName))
 +        {
@@ -5255,7 +5504,7 @@ index 5828a01..0c9352b 100644
      for (std::filesystem::directory_iterator it(dir, ec), end;
           it != end && !ec && count < maxent; it.increment(ec))
      {
-@@ -365,8 +422,9 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
+@@ -365,8 +458,9 @@ int sceMcGetDir(int port, int slot, const char *name, unsigned int mode,
          std::memcpy(table[count].EntryName, leaf.c_str(), leaf.size() + 1);
          count++;
      }
@@ -5266,7 +5515,14 @@ index 5828a01..0c9352b 100644
  }
  
  int sceMcOpen(int port, int slot, const char *name, int mode)
-@@ -402,19 +460,19 @@ int sceMcOpen(int port, int slot, const char *name, int mode)
+@@ -398,23 +492,26 @@ int sceMcOpen(int port, int slot, const char *name, int mode)
+         fmode = "rb";
+     }
+ 
++#ifdef __3DS__
++    if (std::strcmp(fmode, "rb") != 0) CardChanged();
++#endif
+     CloseLeftOpen(path);
      fp = MioPan_FileOpen(MioPanSave::PathUtf8(path).c_str(), fmode);
      if (fp == 0)
      {
@@ -5289,7 +5545,7 @@ index 5828a01..0c9352b 100644
  }
  
  int sceMcClose(int fd)
-@@ -429,7 +487,7 @@ int sceMcClose(int fd)
+@@ -429,15 +526,18 @@ int sceMcClose(int fd)
      f = GetHandle(fd);
      if (f == 0)
      {
@@ -5297,8 +5553,11 @@ index 5828a01..0c9352b 100644
 +        { PostResult(sceMcResNoEntry); SAY("close", "", fd); return 0; }
      }
  
++#ifdef __3DS__
++    CardChanged();
++#endif
      const int result = MioPan_FileCloseHandle(f->fp) == 0
-@@ -437,7 +495,7 @@ int sceMcClose(int fd)
+         ? sceMcResSucceed : WriteFailure(f->path, MC_CLUSTER_SIZE);
      f->fp = 0;
      f->path.clear();
  
@@ -5307,7 +5566,7 @@ index 5828a01..0c9352b 100644
  }
  
  int sceMcRead(int fd, void *buff, int size)
-@@ -453,11 +511,11 @@ int sceMcRead(int fd, void *buff, int size)
+@@ -453,11 +553,11 @@ int sceMcRead(int fd, void *buff, int size)
      f = GetHandle(fd);
      if (f == 0 || buff == 0 || size < 0)
      {
@@ -5321,7 +5580,7 @@ index 5828a01..0c9352b 100644
  }
  
  int sceMcWrite(int fd, const void *buff, int size)
-@@ -473,13 +531,13 @@ int sceMcWrite(int fd, const void *buff, int size)
+@@ -473,13 +573,16 @@ int sceMcWrite(int fd, const void *buff, int size)
      f = GetHandle(fd);
      if (f == 0 || buff == 0 || size < 0)
      {
@@ -5329,6 +5588,9 @@ index 5828a01..0c9352b 100644
 +        { PostResult(sceMcResNoEntry); SAY("write", "", size); return 0; }
      }
  
++#ifdef __3DS__
++    CardChanged();
++#endif
      put = MioPan_FileWrite(f->fp, buff, (std::size_t)size);
      if (put != (std::size_t)size || MioPan_FileFlush(f->fp) != 0)
 -        return PostResult(WriteFailure(f->path, (std::uintmax_t)size));
@@ -5338,7 +5600,13 @@ index 5828a01..0c9352b 100644
  }
  
  int sceMcMkdir(int port, int slot, const char *name)
-@@ -497,10 +555,10 @@ int sceMcMkdir(int port, int slot, const char *name)
+@@ -494,13 +597,16 @@ int sceMcMkdir(int port, int slot, const char *name)
+ 
+     path = CardRoot(port, slot) / NormalizeName(name);
+ 
++#ifdef __3DS__
++    CardChanged();
++#endif
      std::filesystem::create_directories(path, ec);
      if (!std::filesystem::is_directory(path, ec))
      {
@@ -5351,8 +5619,13 @@ index 5828a01..0c9352b 100644
  }
  
  int sceMcDelete(int port, int slot, const char *name)
-@@ -517,20 +575,32 @@ int sceMcDelete(int port, int slot, const char *name)
+@@ -515,22 +621,37 @@ int sceMcDelete(int port, int slot, const char *name)
  
+     path = CardRoot(port, slot) / NormalizeName(name);
+ 
++#ifdef __3DS__
++    CardChanged();
++#endif
      if (!std::filesystem::exists(path, ec))
      {
 -        return PostResult(sceMcResNoEntry);
@@ -5387,11 +5660,12 @@ index 5828a01..0c9352b 100644
  }
  
  int sceMcFormat(int port, int slot)
-@@ -545,7 +615,16 @@ int sceMcFormat(int port, int slot)
+@@ -545,7 +666,17 @@ int sceMcFormat(int port, int slot)
  
      root = CardRoot(port, slot);
  
 +#ifdef __3DS__
++    CardChanged();
 +    for (const Entry &e : List(root))
 +    {
 +        for (const Entry &f : e.dir ? List(root / e.name) : std::vector<Entry>())

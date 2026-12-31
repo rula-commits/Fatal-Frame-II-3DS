@@ -1123,7 +1123,7 @@ static void WatchStep(u32 buttons)
         const u64 chip = __atomic_load_n(&g_chip_since, __ATOMIC_RELAXED);
         FILE *f = fopen(DATA_DIR "stuck.txt", "w");
         if (f) {
-            fprintf(f, "test 55: no step for ten seconds (this can also be slow loading)\n");
+            fprintf(f, "test 56: no step for ten seconds (this can also be slow loading)\n");
             fprintf(f, "step %u, the game was at: %s\n", at, port_where);
             fprintf(f, "drawing core: call %08lx, %lu words waiting\n", (unsigned long)running, (unsigned long)left);
             fprintf(f, "graphics chip: %s", chip ? "being waited for, " : "not being waited for\n");
@@ -1385,7 +1385,7 @@ void MioPan_LogInit(void)
     std::set_terminate(Terminate);
     bool n3ds = false; APT_CheckNew3DS(&n3ds);
     osSetSpeedupEnable(true);
-    VitaLog("Fatal Frame II 3DS, test 55 (Auto expects the worst of 800)");
+    VitaLog("Fatal Frame II 3DS, test 56 (quick menus)");
     VitaLog("built %s %s, %s", __DATE__, __TIME__, n3ds ? "New 3DS" : "OLD 3DS");
     VitaLog("log: %s", s_log ? "sdmc:/fatalframe2/log.txt" : "FAILED TO OPEN");
     VitaLogMemory("boot");
