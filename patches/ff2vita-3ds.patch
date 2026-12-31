@@ -681,10 +681,10 @@ index 7f0aa69..cee89da 100644
          if (debug_var.shadow_model_disp != 0)
          {
 diff --git a/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c b/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c
-index 7df8664..7d280c0 100644
+index 7df8664..2e62e87 100644
 --- a/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c
 +++ b/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c
-@@ -16,6 +16,12 @@
+@@ -16,6 +16,13 @@
   *  use, matching the convention in gra3dSGDData.c.
   * ======================================================================== */
  
@@ -692,18 +692,46 @@ index 7df8664..7d280c0 100644
 +extern "C" int port_skip_draw;
 +void PortPackFenceLoose(void); /* miopan_graph3d.cpp */
 +void PortPackFence(void);
++#include "shape_core_3ds.h"
 +void VitaLog(const char *fmt, ...);
 +#endif
  #include "gra3dSGD.h"
  #include "gra3dSGDData.h"
  #include "gra3d.h"
-@@ -257,22 +263,41 @@ static void SetVUVNData(SGDPROCUNITHEADER *pPUHead)
+@@ -257,22 +264,84 @@ static void SetVUVNData(SGDPROCUNITHEADER *pPUHead)
   * Only valid immediately after a SetVUVNDataPost() call. */
  static DVECTOR *s_pPostVUVNVerts;
  
 +#ifdef __3DS__
 +DVECTOR *MioPan_Graph3dPostSlice(SGDPROCUNITHEADER *vuvn, int vertex_count); /* miopan_graph3d.cpp */
 +static int IsPostSkinVertexBufferActive(void);
++#endif
++
++#ifdef __3DS__
++/* The memory of the model that is drawn: from its head to the last of its arrays. */
++static void ShapeModel(uintptr_t *from, uintptr_t *to)
++{
++    const SGDFILEHEADER *const model = _GetSGDTop();
++    *from = *to = (uintptr_t)model;
++    if (model == NULL || model->pVectorInfo == NULL) { *from = 0; *to = ~(uintptr_t)0; return; }
++    for (const SGDVECTORADDRESS &a : model->pVectorInfo->aAddress)
++    {
++        const uintptr_t at[3] = {(uintptr_t)(const void *)a.pvVertex.get(), (uintptr_t)(const void *)a.pvNormal.get(),
++                                 (uintptr_t)(const void *)a.pVertexList.get()};
++        for (uintptr_t p : at) *to = p > *to ? p : *to;
++    }
++}
++/* A shaped unit's points, gathered from where they are into a slice of their own. */
++struct ShapeGather { DVECTOR *dst; _VECTORADDRESS *from; int count; };
++static void RunShapeGather(void *what)
++{
++    const ShapeGather &g = *(const ShapeGather *)what;
++    for (int i = 0; i < g.count; i++)
++    {
++        *(u_long128 *)&g.dst[i][0] = *(u_long128 *)g.from[i].pVertex.get();
++        *(u_long128 *)&g.dst[i][1] = *(u_long128 *)g.from[i].pNormal.get();
++    }
++}
 +#endif
 +
  static void SetVUVNDataPost(SGDPROCUNITHEADER *pPUHead)
@@ -734,12 +762,28 @@ index 7df8664..7d280c0 100644
  
      /* The original copies the complete two-qword VUVN header. */
 +#ifdef __3DS__
++    if (ShapeCoreOn())
++    {
++        const int type = rVUVNDesc.ucVectorType;
++        if (slice != NULL && ((type != 2 && type != 3) || pVI->pWeightedList != NULL))
++        {
++            uintptr_t from, to;
++            ShapeModel(&from, &to);
++            ShapeGather &g = *(ShapeGather *)ShapeAlloc(RunShapeGather, from, to);
++            g.dst = &ravDest[1];
++            g.from = raVA;
++            g.count = rVUVNDesc.sNumVertex;
++            ShapeSend();
++            return;
++        }
++        ShapeWait(); /* what follows is done here */
++    }
 +    if (slice == NULL)
 +#endif
      std::memcpy(&ravDest[0], pVUVNData, sizeof(*pVUVNData));
  
      switch (rVUVNDesc.ucVectorType)
-@@ -354,6 +379,9 @@ static void SetVUVNDataPost(SGDPROCUNITHEADER *pPUHead)
+@@ -354,6 +423,9 @@ static void SetVUVNDataPost(SGDPROCUNITHEADER *pPUHead)
      }
      }
  
@@ -749,7 +793,7 @@ index 7df8664..7d280c0 100644
      g3dDmaClosePacket(&ravDest[1 + rVUVNDesc.sNumVertex]);
  }
  
-@@ -779,7 +807,9 @@ static int CheckBoundingBox(SGDPROCUNITHEADER *pPUHead)
+@@ -779,7 +851,9 @@ static int CheckBoundingBox(SGDPROCUNITHEADER *pPUHead)
      SGDCOORDINATE       CoordIn;
  
  #ifdef __vita__
@@ -759,7 +803,7 @@ index 7df8664..7d280c0 100644
      {
          /* The same tests; only the flag of the coordinate is written. */
          pCoord = gra3dsgdGetCoordinate(rBBDesc.iCoordId);
-@@ -971,6 +1001,45 @@ static void SetCoordData(GRA3DVU1LIGHTDATA *pVu1LightData, SGDPROCUNITHEADER *pP
+@@ -971,6 +1045,45 @@ static void SetCoordData(GRA3DVU1LIGHTDATA *pVu1LightData, SGDPROCUNITHEADER *pP
  
  static int s_iWriteSize;   /* sdata 3f12d8 */
  
@@ -805,7 +849,7 @@ index 7df8664..7d280c0 100644
  static void _CalcWeightedVectorBuffer(_ONELIST *aList, int iNumList, float pvDest[][4],
                                        float pvSrc[][4], LPFUNC_CALCWEIGHTEDVECTORBUFFER pFunc)
  {
-@@ -1001,6 +1070,34 @@ static void _CalcWeightedVectorBuffer(_ONELIST *aList, int iNumList, float pvDes
+@@ -1001,6 +1114,34 @@ static void _CalcWeightedVectorBuffer(_ONELIST *aList, int iNumList, float pvDes
          _CalcWeightedLocalWorldMatrix(matWork, gra3dsgdGetCoordinate(rList.sCoordId1)->matLocalWorld);
          sceVu0LoadMatrix1(matWork);
  
@@ -840,11 +884,90 @@ index 7df8664..7d280c0 100644
  #ifdef __vita__
          if (g_vitaOpt7)
          {
-@@ -1032,7 +1129,11 @@ static void CalcVertexBuffer(SGDPROCUNITHEADER *pPUHead)
+@@ -1020,6 +1161,67 @@ static void _CalcWeightedVectorBuffer(_ONELIST *aList, int iNumList, float pvDes
+     }
+ }
+ 
++#ifdef __3DS__
++/* One list of points between two bones, for the fourth core.  The bones are copied:
++ * the game moves them on. */
++struct ShapeBlend
++{
++    float (*dst)[4];
++    const float (*src)[4];
++    int   count, normal;
++    float bone0[4][4], bone1[4][4];
++#ifdef PACK_VERIFY
++    unsigned sum;
++#endif
++};
++#ifdef PACK_VERIFY /* nobody may change the points between the sending and the shaping */
++void VitaLog(const char *fmt, ...);
++static unsigned ShapeSum(const void *p, int bytes)
++{
++    unsigned h = 2166136261u;
++    for (int i = 0; i < bytes / 4; i++) h = (h ^ ((const unsigned *)p)[i]) * 16777619u;
++    return h;
++}
++#endif
++static void RunShapeBlend(void *what)
++{
++    ShapeBlend &b = *(ShapeBlend *)what;
++    float m0[4][4], m1[4][4];
++#ifdef PACK_VERIFY
++    static unsigned n, bad;
++    if (ShapeSum(b.src, b.count * 32) != b.sum && ++bad <= 20) VitaLog("verify: points of blend %u were changed", n);
++    if (++n % 5000 == 0) VitaLog("verify: %u blends, %u changed", n, bad);
++#endif
++    _CalcWeightedLocalWorldMatrix(m0, b.bone0);
++    _CalcWeightedLocalWorldMatrix(m1, b.bone1);
++    if (b.normal) PortBlendList<true>(b.dst, b.src, b.count, m0, m1);
++    else PortBlendList<false>(b.dst, b.src, b.count, m0, m1);
++}
++static void SendShapeBlend(_ONELIST *aList, int iNumList, float pvDest[][4], float pvSrc[][4], int normal)
++{
++    static_assert(sizeof(ShapeBlend) <= SHAPE_ROOM);
++    uintptr_t from, to;
++    ShapeModel(&from, &to);
++    for (int i = 0; i < iNumList; i++)
++    {
++        const _ONELIST &rList = aList[i];
++        ShapeBlend &b = *(ShapeBlend *)ShapeAlloc(RunShapeBlend, from, to);
++        b.dst = pvDest;
++        b.src = pvSrc;
++        b.count = rList.usNumVector;
++        b.normal = normal;
++#ifdef PACK_VERIFY
++        b.sum = ShapeSum(pvSrc, b.count * 32);
++#endif
++        memcpy(b.bone0, gra3dsgdGetCoordinate(rList.sCoordId0)->matLocalWorld, sizeof(b.bone0));
++        memcpy(b.bone1, gra3dsgdGetCoordinate(rList.sCoordId1)->matLocalWorld, sizeof(b.bone1));
++        ShapeSend();
++        pvDest += rList.usNumVector;
++        pvSrc  += rList.usNumVector * 2;
++    }
++}
++#endif
++
+ static void CalcVertexBuffer(SGDPROCUNITHEADER *pPUHead)
+ {
+     MioPanProfileScope profile(MIOPAN_PROFILE_MESH_SKINNING);
+@@ -1032,7 +1234,22 @@ static void CalcVertexBuffer(SGDPROCUNITHEADER *pPUHead)
      if (pPUHead->CoordDesc.iCoordId1 != 0)
      {
  #ifdef __vita__
 +#ifdef __3DS__
++        if (ShapeCoreOn())
++        {
++            pVL = (_VERTEXLIST *)(u_int *)pVI->pWeightedList;
++            if (pVL != NULL)
++            {
++                _VERTEXLIST *pNL = (_VERTEXLIST *)&pVL->aList[pVL->iNumList];
++                SendShapeBlend(pVL->aList, pVL->iNumList, s_pGlobalVertexBuffer, (float (*)[4])(float *)pVI->pWeightedVertex, 0);
++                SendShapeBlend(pNL->aList, pNL->iNumList, s_pGlobalNormalBuffer, (float (*)[4])(float *)pVI->pWeightedNormal, 1);
++            }
++            return;
++        }
 +        PortPackFenceLoose(); /* skinned shapes have copies of their own */
 +#else
          VitaMeshFence(); /* the buffer below may still be read */
@@ -852,7 +975,25 @@ index 7df8664..7d280c0 100644
  #endif
          pVL = (_VERTEXLIST *)(u_int *)pVI->pWeightedList;
          if (pVL != NULL)
-@@ -1909,6 +2010,13 @@ void SgSortPreProcess(u_int *_prim)
+@@ -1805,11 +2022,17 @@ void _SetCoordCache(CoordCache *pCC)
+ 
+ float (*_GetGlobalVertexBuffer())[4]
+ {
++#ifdef __3DS__
++    ShapeWait();
++#endif
+     return (float (*)[4])s_pGlobalVertexBuffer;
+ }
+ 
+ float (*_GetGlobalNormalBuffer())[4]
+ {
++#ifdef __3DS__
++    ShapeWait();
++#endif
+     return (float (*)[4])s_pGlobalNormalBuffer;
+ }
+ 
+@@ -1909,6 +2132,13 @@ void SgSortPreProcess(u_int *_prim)
  
  void _gra3dDrawSGD(SGDFILEHEADER *pSGDTop, SGDRENDERTYPE type, SGDCOORDINATE *pCoord, int pnum)
  {
@@ -866,7 +1007,7 @@ index 7df8664..7d280c0 100644
  #ifdef __vita__
      VitaMeshModelScope mesh_scope;
  #endif
-@@ -2114,6 +2222,9 @@ static void ChangeST(SGDVUMESHTEXGIFTAG *pMGTHead, int iNumMesh, float fAddS, fl
+@@ -2114,6 +2344,9 @@ static void ChangeST(SGDVUMESHTEXGIFTAG *pMGTHead, int iNumMesh, float fAddS, fl
      SGDVUMESHSTREGSET *pMSTReg;
      SGDVUMESHSTDATA   *pMSTData;
  
@@ -3738,10 +3879,13 @@ index e37fe69..d040231 100644
  }
  
 diff --git a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
-index 6798189..6743ee6 100644
+index 6798189..26fd651 100644
 --- a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
 +++ b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
-@@ -1,12 +1,17 @@
+@@ -1,12 +1,20 @@
++#ifdef __3DS__
++#include "shape_core_3ds.h"
++#endif
  #include "miopan_graph3d.h"
 +#ifdef __ARM_NEON
 +#include <arm_neon.h>
@@ -3760,7 +3904,7 @@ index 6798189..6743ee6 100644
  #endif
  #include "miopan_scenery.h"
  
-@@ -19,6 +24,12 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
+@@ -19,6 +27,12 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
  #include "miopan/gs/miopan_gs_c.h"
  #include "miopan/miopan_profiler.h"
  #include "miopan_renderer.h"
@@ -3773,7 +3917,7 @@ index 6798189..6743ee6 100644
  
  #include <SDL3/SDL_cpuinfo.h>
  #include <SDL3/SDL_mutex.h>
-@@ -33,6 +44,7 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
+@@ -33,6 +47,7 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
  #include <cstdlib>
  #include <deque>
  #include <optional>
@@ -3781,7 +3925,7 @@ index 6798189..6743ee6 100644
  #include <unordered_map>
  #include <vector>
  
-@@ -984,6 +996,10 @@ void ExpandVu1Snapshot(MioPanLightState *state,
+@@ -984,6 +999,10 @@ void ExpandVu1Snapshot(MioPanLightState *state,
   * evaluate one law rather than two, and the packing is the microcode's: an
   * unused lane carries a zero colour and a zero bTimes and so contributes
   * nothing. */
@@ -3792,7 +3936,7 @@ index 6798189..6743ee6 100644
  int BuildFragmentLightState(MioPanLightState *state,
                              const float *local_world)
  {
-@@ -1003,7 +1019,22 @@ int BuildFragmentLightState(MioPanLightState *state,
+@@ -1003,7 +1022,22 @@ int BuildFragmentLightState(MioPanLightState *state,
          return 0;
      }
  
@@ -3816,7 +3960,7 @@ index 6798189..6743ee6 100644
      gra3dSnapshotVu1Lighting(&vu);
  
      int terms;
-@@ -1031,6 +1062,15 @@ int BuildFragmentLightState(MioPanLightState *state,
+@@ -1031,6 +1065,15 @@ int BuildFragmentLightState(MioPanLightState *state,
  
      ExpandVu1Snapshot(state, vu);
      state->config[2] = terms;
@@ -3832,7 +3976,7 @@ index 6798189..6743ee6 100644
  
      /* Widen whichever positional types the shader is about to evaluate, past
       * the three lanes _SelectLightByType() left in the snapshot.  Anything the
-@@ -1876,6 +1916,16 @@ void AppendRuntimePreloadedMesh(unsigned int stream,
+@@ -1876,6 +1919,16 @@ void AppendRuntimePreloadedMesh(unsigned int stream,
   *  resident unit is the streamed unit by construction; all that changes is
   *  where its vertices live.
   * ======================================================================== */
@@ -3849,7 +3993,7 @@ index 6798189..6743ee6 100644
  struct ResidentPresetUnit
  {
      /* The VUVN latched when this unit was decoded.  A walker that hands over
-@@ -1888,6 +1938,7 @@ struct ResidentPresetUnit
+@@ -1888,6 +1941,7 @@ struct ResidentPresetUnit
  #ifdef __vita__
      float bounds[6];            /* object space: min x y z, max x y z */
      PacketNote packet;
@@ -3857,7 +4001,7 @@ index 6798189..6743ee6 100644
  #endif
  };
  
-@@ -2014,6 +2065,11 @@ inline UnitSlot &UnitSlotOf(const SGDPROCUNITHEADER *mesh)
+@@ -2014,6 +2068,11 @@ inline UnitSlot &UnitSlotOf(const SGDPROCUNITHEADER *mesh)
  }
  #endif
  
@@ -3869,7 +4013,7 @@ index 6798189..6743ee6 100644
  void SweepIdleResidentModels(unsigned long long frame)
  {
      if (frame < s_resident_last_sweep + kResidentSweepInterval)
-@@ -2021,10 +2077,15 @@ void SweepIdleResidentModels(unsigned long long frame)
+@@ -2021,10 +2080,15 @@ void SweepIdleResidentModels(unsigned long long frame)
          return;
      }
      s_resident_last_sweep = frame;
@@ -3886,7 +4030,7 @@ index 6798189..6743ee6 100644
          {
              MioPan_RendererReleaseResidentMesh(it->second.mesh);
              it = s_resident_models.erase(it);
-@@ -2050,6 +2111,9 @@ void SweepIdleResidentModels(unsigned long long frame)
+@@ -2050,6 +2114,9 @@ void SweepIdleResidentModels(unsigned long long frame)
              ++it;
          }
      }
@@ -3896,7 +4040,7 @@ index 6798189..6743ee6 100644
  }
  
  /* The streamed path's normal, as EncodeMeshNormal() leaves it: unit length,
-@@ -2569,6 +2633,9 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
+@@ -2569,6 +2636,9 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
      ResidentPresetModel &model = RegisterResidentPresetModel(owner, frame);
  #ifdef __vita__
      UnitSlot &slot = UnitSlotOf(mesh);
@@ -3906,7 +4050,7 @@ index 6798189..6743ee6 100644
      if (g_vitaOpt7 && slot.mesh == mesh && slot.generation == s_unit_generation &&
          slot.model == &model && slot.unit->vuvn == vuvn && model.mesh != 0)
      {
-@@ -2911,6 +2978,33 @@ Tim2Source &RegisterTim2Source(void *source, int kind)
+@@ -2911,6 +2981,33 @@ Tim2Source &RegisterTim2Source(void *source, int kind)
      return found->second;
  }
  
@@ -3940,7 +4084,7 @@ index 6798189..6743ee6 100644
  void RetireTim2Source(const void *source)
  {
      const auto found = s_tim2_sources.find(source);
-@@ -3167,6 +3261,96 @@ void VerifyPacketNote(const SGDPROCUNITHEADER *mesh, const _SGDVUMESHCOLORDATA *
+@@ -3167,6 +3264,96 @@ void VerifyPacketNote(const SGDPROCUNITHEADER *mesh, const _SGDVUMESHCOLORDATA *
  }
  #endif
  
@@ -4037,7 +4181,7 @@ index 6798189..6743ee6 100644
  extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
                                               SGDPROCUNITHEADER *vuvn,
                                               SGDPROCUNITHEADER *mesh,
-@@ -3190,7 +3374,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3190,7 +3377,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
      int                   static_vertex_count;
      int                   fragment_terms;
      bool                  fragment_lighting;
@@ -4049,7 +4193,7 @@ index 6798189..6743ee6 100644
  
      if (owner == nullptr || vuvn == nullptr || mesh == nullptr ||
          local_world == nullptr)
-@@ -3327,6 +3515,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3327,6 +3518,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
      /* A shadow receiver's pipeline takes neither the colours nor the lights,
       * so neither is built for one. */
      const bool receiver = MioPan_RendererShadowReceiverActive() != 0;
@@ -4068,7 +4212,7 @@ index 6798189..6743ee6 100644
      fragment_terms =
          receiver ? 0 : BuildFragmentLightState(&fragment_lights, local_world);
      fragment_lighting = fragment_terms != 0;
-@@ -3397,6 +3597,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3397,6 +3600,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
                           fragment_lighting ? &fragment_lights : nullptr,
                           receiver);
  
@@ -4087,7 +4231,7 @@ index 6798189..6743ee6 100644
      {
          /* For the colour walk only, as the kernel lights through it. */
          std::optional<HostWorldTransform> world;
-@@ -3633,7 +3845,414 @@ static bool DrawRuntimeMeshIndexed(const sceGsTex0 *tex0,
+@@ -3633,7 +3848,454 @@ static bool DrawRuntimeMeshIndexed(const sceGsTex0 *tex0,
      return true;
  }
  
@@ -4207,19 +4351,30 @@ index 6798189..6743ee6 100644
 +    PackJob  job;
 +    int      state; /* atomic */
 +    bool     loose;
++    uint32_t needs; /* how far the fourth core must be */
 +    uintptr_t from, to; /* loose: the model it is read from; 0 0: some other place */
 +};
 +constexpr uint32_t kPack = 1024; /* a picture has some 500 with the outlines for shadows */
 +static PackSlot s_pack[kPack];
 +static uint32_t s_pack_head, s_pack_first, s_pack_loose_first; /* the game core's */
 +
-+static void PackSlotRun(PackSlot *slot)
++/* False: the points it reads are still being shaped on the fourth core. */
++static bool PackSlotRun(PackSlot *slot)
 +{
++    if (!ShapeReached(__atomic_load_n(&slot->needs, __ATOMIC_ACQUIRE)))
++    {
++        return __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != PACK_READY;
++    }
 +    int ready = PACK_READY;
 +    if (!__atomic_compare_exchange_n(&slot->state, &ready, PACK_TAKEN, false, __ATOMIC_ACQ_REL,
 +                                     __ATOMIC_ACQUIRE))
 +    {
-+        return; /* the other core has it */
++        return true; /* another core has it */
++    }
++    if (!ShapeReached(slot->needs)) /* it was a newer job by now */
++    {
++        __atomic_store_n(&slot->state, PACK_READY, __ATOMIC_RELEASE);
++        return false;
 +    }
 +    PackMesh(slot->job);
 +#ifdef PACK_VERIFY
@@ -4229,6 +4384,7 @@ index 6798189..6743ee6 100644
 +    if (at % 5000 == 0) VitaLog("verify: %u shapes checked, %u differ", at, bad);
 +#endif
 +    __atomic_store_n(&slot->state, PACK_DONE, __ATOMIC_RELEASE);
++    return true;
 +}
 +static void RunPackMesh(void *what) { PackSlotRun(*(PackSlot **)what); }
 +
@@ -4243,8 +4399,28 @@ index 6798189..6743ee6 100644
 +    }
 +    for (; next != head; next++)
 +    {
-+        PackSlotRun(&s_pack[next & (kPack - 1)]);
++        if (!PackSlotRun(&s_pack[next & (kPack - 1)])) break;
 +    }
++}
++
++/* The fourth core, when nothing is left to shape: one job.  0: there is none. */
++static int PackIdle(void)
++{
++    static uint32_t next;
++    const uint32_t  head = __atomic_load_n(&s_pack_head, __ATOMIC_ACQUIRE);
++    if (head - next > kPack)
++    {
++        next = head - kPack;
++    }
++    for (; next != head; next++)
++    {
++        PackSlot *slot = &s_pack[next & (kPack - 1)];
++        if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != PACK_READY) continue;
++        if (!PackSlotRun(slot)) return 0; /* something new to shape came in between */
++        next++;
++        return 1;
++    }
++    return 0;
 +}
 +
 +static void PackFinish(uint32_t from, uint32_t to, bool loose_only)
@@ -4266,6 +4442,7 @@ index 6798189..6743ee6 100644
 +        }
 +        for (int looks = 0; __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != PACK_DONE; looks++)
 +        {
++            PackSlotRun(slot); /* it may have waited for its points */
 +            if (looks > 2000)
 +            {
 +                svcSleepThread(20000);
@@ -4333,14 +4510,17 @@ index 6798189..6743ee6 100644
 +    slot->loose = loose;
 +    slot->from = slot->to = 0;
 +    if (loose) PackSource(job, &slot->from, &slot->to);
++    __atomic_store_n(&slot->needs, ShapeMark(), __ATOMIC_RELEASE);
 +    __atomic_store_n(&slot->state, PACK_READY, __ATOMIC_RELEASE);
 +    static bool told;
 +    if (!told)
 +    {
 +        told = true;
 +        DrawCoreBetween(PackBetween);
++        ShapeCoreIdle(PackIdle);
 +    }
-+    __atomic_store_n(&s_pack_head, s_pack_head + 1, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_pack_head, s_pack_head + 1, __ATOMIC_SEQ_CST);
++    ShapeNudge();
 +    *(PackSlot **)DrawCoreAlloc(RunPackMesh, sizeof(PackSlot *)) = slot;
 +    DrawCoreSend(1);
 +    marks[at] = DrawCoreMark();
@@ -4348,7 +4528,8 @@ index 6798189..6743ee6 100644
 +
 +void PortPackFence(void)
 +{
-+    PackFinish(s_pack_first, s_pack_head, false);
++    PackFinish(s_pack_first, s_pack_head, false); /* this core helps */
++    ShapeWait();
 +    s_pack_first = s_pack_loose_first = s_pack_head;
 +}
 +
@@ -4374,6 +4555,7 @@ index 6798189..6743ee6 100644
 + * read from the same model is done first.  Another model does not matter. */
 +void PortPackFenceWrite(const void *p)
 +{
++    ShapeWaitFor(p);
 +    const uintptr_t at = (uintptr_t)p;
 +    for (uint32_t i = s_pack_first; i != s_pack_head; i++)
 +    {
@@ -4483,11 +4665,13 @@ index 6798189..6743ee6 100644
 +    }
 +    if (job.rgba != nullptr)
 +    {
++        ShapeWait(); /* the points may still be on their way */
 +        PackMesh(job); /* the colours are the next shape's too: no waiting */
 +    }
 +    else
 +    {
 +#ifdef PACK_VERIFY
++        ShapeWait();
 +        PackMesh(job);
 +        job.check = PackSum(job);
 +        memset(out.v + out.base, 0x55, (size_t)total * sizeof(GfxVtx));
@@ -4503,7 +4687,7 @@ index 6798189..6743ee6 100644
  namespace
  {
  /* The vertices of one moving unit, to be copied into stream memory. */
-@@ -3998,7 +4617,11 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -3998,7 +4660,11 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      sceGsTex0             tex0_value;
      const sceGsTex0      *tex0;
      RUNTIME_VERTEX_COLORS &colors = s_mesh_decode_scratch.lighting;
@@ -4515,7 +4699,7 @@ index 6798189..6743ee6 100644
      int                   mesh_type;
      int                   mesh_family;
      int                   num_mesh;
-@@ -4047,7 +4670,7 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4047,7 +4713,7 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      const MioPanLightState *fragment_lights_p =
          fragment_lighting ? &fragment_lights : nullptr;
  
@@ -4524,7 +4708,7 @@ index 6798189..6743ee6 100644
      /* Unlit debug views and white meshes stay on the CPU path. */
      if (!fragment_lighting && !g_dbg_nolighting && !g_dbg_flatcolor && VitaLitEnabled() &&
          MioPan_RendererGetIndexedStreams())
-@@ -4068,6 +4691,21 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4068,6 +4734,22 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      }
  #endif
  
@@ -4541,12 +4725,13 @@ index 6798189..6743ee6 100644
 +            return;
 +        }
 +    }
++    ShapeWait(); /* from here on the points are read by this core */
 +#endif
 +
      if (mesh_family == 0x80 || mesh_family == 0x82)
      {
          BuildRuntimeVertexColors(
-@@ -4087,6 +4725,13 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4087,6 +4769,13 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
              fragment_lights_p);
      }
  
@@ -4560,7 +4745,7 @@ index 6798189..6743ee6 100644
      if (DrawRuntimeMeshIndexed(tex0, bound_texture, vuvn, mesh, mesh_family,
                                 local_world, fragment_lights_p, post_positions,
                                 post_normals, colors))
-@@ -4424,6 +5069,30 @@ void MioPan_Graph3dDrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4424,6 +5113,30 @@ void MioPan_Graph3dDrawRuntimeMesh(SGDFILEHEADER *owner,
      DrawRuntimeMesh(owner, vuvn, mesh, local_world, nullptr, nullptr);
  }
  
@@ -4749,7 +4934,7 @@ index 6d19c7e..72bd2f0 100644
      {
          LiberateDataMemoryArea(auto_load_data_buff);                    /* 609 */
 diff --git a/zero_rom/zero2np/src/sdk/iop_host.cpp b/zero_rom/zero2np/src/sdk/iop_host.cpp
-index e756faa..e8ee682 100644
+index e756faa..39eef70 100644
 --- a/zero_rom/zero2np/src/sdk/iop_host.cpp
 +++ b/zero_rom/zero2np/src/sdk/iop_host.cpp
 @@ -252,7 +252,10 @@ static IopTimer *FindTimer(int timer_id)
@@ -4817,27 +5002,7 @@ index e756faa..e8ee682 100644
  
      IopThread *th = (IopThread *)SDL_GetTLS(&iop_thread_tls);
  
-@@ -685,8 +710,19 @@ int MioPan_IopWaitSema(int semid)
-     }
-     else
-     {
-+#ifdef __3DS__
-+        /* PORT: SDL's 3DS timed wait wakes 10,000 times a second for as long as it
-+         * waits.  Keep that for the first 2 ms (handshakes during loading), then
-+         * wake 1,000 times a second. */
-+        int polls = 0;
-+        while (!SDL_TryWaitSemaphore(s->sem))
-+        {
-+            SDL_DelayNS(polls < 20 ? 100000 : 1000000);
-+            polls++;
-+#else
-         while (!SDL_WaitSemaphoreTimeout(s->sem, IOP_TERMINATE_POLL_MS))
-         {
-+#endif
-             if (iop_shutdown)
-                 break;
- 
-@@ -694,6 +730,9 @@ int MioPan_IopWaitSema(int semid)
+@@ -694,6 +719,9 @@ int MioPan_IopWaitSema(int semid)
          }
      }
  

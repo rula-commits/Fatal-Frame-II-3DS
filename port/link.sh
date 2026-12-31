@@ -3,7 +3,7 @@
 O=$P/obj/game2
 arm-none-eabi-gcc $ARCH -x assembler-with-cpp -c $P/port/crt0_3ds.s -o $P/obj/crt0.o
 arm-none-eabi-gcc $ARCH -c $P/port/hi_copy.s -o $P/obj/hi_copy.o
-W="-Wl,--wrap=MioPan_InputButtonHeld,--wrap=SDL_CreateThreadRuntime,--wrap=SDL_IOFromFile,--wrap=memcmp,--wrap=linearAlloc,--wrap=linearMemAlign,--wrap=linearFree,--wrap=linearSpaceFree,--wrap=threadCreate"
+W="-Wl,--wrap=SDL_WaitSemaphoreTimeoutNS,--wrap=MioPan_InputButtonHeld,--wrap=SDL_CreateThreadRuntime,--wrap=SDL_IOFromFile,--wrap=memcmp,--wrap=linearAlloc,--wrap=linearMemAlign,--wrap=linearFree,--wrap=linearSpaceFree,--wrap=threadCreate"
 # port/3ds_hi.ld keeps the PS2 addresses free; port/pack3dsx.py makes the .3dsx.
 # The sysbase objects go in directly so they beat newlib's
 arm-none-eabi-g++ $ARCH -nostartfiles -T $P/port/3ds_hi.ld -Wl,-d,--orphan-handling=warn,--use-blx,--gc-sections,--no-enum-size-warning,-Map=$P/obj/ff2.map $W \

@@ -194,3 +194,11 @@ int main(int argc, char **argv) {
     for (auto &m : g_gpu.missing()) printf("not modelled: %s\n", m.c_str());
     for (auto &m : g_gpu.broken()) { printf("BREAKS A CHIP RULE: %s\n", m.c_str()); bad++; }
     printf(bad ? "FAILED\n" : "passed\n"); return bad != 0; }
+
+/* The fourth core has nothing to do here. */
+extern "C" {
+void     ShapeWaitMark(uint32_t) {}
+uint32_t ShapeMark(void) { return 0; }
+int      ShapeCoreOn(void) { return 0; }
+void     ShapeFlush(const void *, uint32_t) {}
+}

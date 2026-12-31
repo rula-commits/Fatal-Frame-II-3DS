@@ -5,7 +5,7 @@ It is a fan project, made for use with your own disc. **No game data is included
 
 **Status: early test version.** The game has been played on a real console from the start into chapter 2, with a
 ghost fight. Nobody has finished it on a console yet. Expect glitches and crashes, and save often.
-The newest build, test 51, has run in an emulator but not on a console yet. Test 50, which differs only by one fix, has run on a console.
+The newest build, test 52, has run in an emulator but not on a console yet. Test 50 has run on a console.
 
 ## What works
 - The game on the top screen, and a drawn menu with the floor map on the bottom screen

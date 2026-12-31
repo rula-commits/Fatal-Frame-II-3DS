@@ -1,6 +1,7 @@
 /* See gfx_3ds.h. */
 #include "gfx_3ds.h"
 #include "draw_core_3ds.h"
+#include "shape_core_3ds.h"
 #include "present_3ds.h"
 
 #include <3ds.h>
@@ -1115,7 +1116,7 @@ void ClearTarget()
     }
 }
 
-struct EndCall { uint32_t ring_used; };
+struct EndCall { uint32_t ring_used, shaped; };
 void ExecEnd(void *what)
 {
     if (!s_in_frame)
@@ -1123,6 +1124,7 @@ void ExecEnd(void *what)
         return;
     }
     Flush();
+    ShapeWaitMark(((const EndCall *)what)->shaped); /* the fourth core's shapes are in memory */
     /* Jobs run here wrote colours into the ring: once, out of this core's cache. */
     const uint32_t ring_used = ((const EndCall *)what)->ring_used;
     if (ring_used > 0)
@@ -1446,8 +1448,11 @@ void GfxEndFrame(void)
     if (g_ring_used > 0)
     {
         Clean(s_ring[g_buffer], g_ring_used);
+        if (ShapeCoreOn()) ShapeFlush(s_ring[g_buffer], g_ring_used);
     }
-    ((EndCall *)DrawCoreAlloc(ExecEnd, sizeof(EndCall)))->ring_used = g_ring_used;
+    EndCall *const end = (EndCall *)DrawCoreAlloc(ExecEnd, sizeof(EndCall));
+    end->ring_used = g_ring_used;
+    end->shaped = ShapeMark();
     DrawCoreSend(1);
     g_end_mark = DrawCoreMark();
     g_rec = false;

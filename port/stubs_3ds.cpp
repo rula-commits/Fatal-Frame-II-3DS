@@ -9,6 +9,7 @@
 #include <string.h>
 #include "gfx_3ds.h"
 #include "draw_core_3ds.h"
+#include "shape_core_3ds.h"
 
 extern "C" unsigned long long svcGetSystemTick(void);
 #define TICKS_PER_MS 268123.480
@@ -127,6 +128,13 @@ void VitaHarnessFrame(void)
             const double working = busy > chip_wait ? (busy - chip_wait) * per : 0.0;
             VitaLog(" drawing core: %.1f ms/frame working, %.1f waiting for the chip", working, chip_wait * per);
             VitaLog(" game core waited for the drawing core: %.1f ms/frame", waited * per);
+            {
+                static uint32_t was_busy, was_waited;
+                const uint32_t b = ShapeBusy(), w = ShapeWaited();
+                VitaLog(" fourth core shaping: %.1f ms/frame, game core waited for it: %.1f", (b - was_busy) * per, (w - was_waited) * per);
+                was_busy = b;
+                was_waited = w;
+            }
         }
         for (int i = 0; i < MIOPAN_PROFILE_PHASE_COUNT; i++) {
             const unsigned over = Fine(i) ? s_fine_frames : s_frames;

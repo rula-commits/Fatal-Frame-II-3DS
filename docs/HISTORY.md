@@ -340,3 +340,21 @@ first tests, that looks for damaged motion data.
 - Now a load takes away the notes of the memory it goes to. Data that is whole by its own lengths is never called damaged. An empty list
   of motions is no damage either.
 - The player's own case has not been repeated here: the files of that place were not at hand.
+
+## Test 52: the game core gets help
+Test 50 on a console, in the slow hall at 400 columns: the chip needs 22 ms, the drawing core 22, the game core 31 on average and up to 48,
+of 33.4. It changed between 15 and 18 pictures. So this test is about the game core. (Times below are from an emulator with the graphics
+chip left out; "before" is the same build with the new work switched off.)
+
+- **One late picture every second was the menu's.** A page of the bottom screen took the game core about 35 ms, and a page with a number
+  that changes every second was drawn every second. All drawing there has its own thread now, on the fourth core, and a page is only drawn
+  for what it shows. The slowest picture in the hall went from 66 ms to 34.
+- **The fourth core shapes the bodies** (`port/shape_core_3ds.c`), beside the sound. The bones are copied when the job is sent. Packing the
+  shapes for the chip is done by whichever of the drawing core and the fourth core is free, and by the game core only when it would wait.
+- **Waiting threads sleep** (`port/semwait_3ds.c`). SDL's timed wait looked again and again; the sound stream's threads took the game core's
+  time that way.
+- The game core in the hall at 400 columns: 30.0 ms before, 26.8 now.
+- **Auto** judged 400 columns by the time the processor needs at 800, and so stayed at 800. It allows for the difference now.
+- Checked on a full tour: 375,000 shapes packed again and compared, none different; 330,000 lists of points unchanged between sending and
+  shaping.
+- What the graphics chip does with this can only be seen on a console: at 800 columns the hall needs 39 ms of it, so 30 pictures are for 400.

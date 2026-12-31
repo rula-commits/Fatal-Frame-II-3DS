@@ -15,6 +15,7 @@
 #include "gfx_3ds.h"
 #include "present_3ds.h"
 #include "draw_core_3ds.h"
+#include "shape_core_3ds.h"
 
 #define DATA_DIR "sdmc:/fatalframe2/"
 #ifndef LOG_LINES_PER_SECOND
@@ -456,6 +457,8 @@ extern "C" int  MioPan_InputGetGyroLook(void);
 extern "C" void MioPan_InputSetGyroLook(int enable);
 extern "C" void MioPan_InputSetFinderAimStick(int stick);
 
+static bool s_fourth; /* there is a fourth core to use */
+
 /* ---- the floor map on the bottom screen (port/map_3ds.cpp) ------------------ */
 extern "C" void PortMapWork(void);
 extern "C" void PortMapTick(int again);
@@ -466,25 +469,38 @@ static LightLock  s_map_lock = 1;
 static Thread     s_map_thread;
 static volatile bool s_map_stop;
 
+/* All drawing on the bottom screen is this thread's.  The game's thread did the menu, and
+ * a page took it 35 ms: with a number on it that changes every second, that was one late
+ * picture a second (found in test 52). */
+static volatile int s_map_wanted;
+static void PanelWork(void);
 static void MapWorker(void *)
 {
     while (true) {
         LightEvent_Wait(&s_map_event);
         if (s_map_stop) return;
-        PortMapWork();
+        PanelWork();
+        if (__atomic_exchange_n(&s_map_wanted, 0, __ATOMIC_ACQ_REL)) PortMapWork();
     }
 }
-extern "C" void PortMapSignal(void)
+static bool BottomSignal(void)
 {
     static bool tried;
     if (!tried) {
         tried = true;
         LightEvent_Init(&s_map_event, RESET_ONESHOT);
-        /* Below everything: it runs while the game waits for the drawing core. */
-        s_map_thread = threadCreate(MapWorker, NULL, 32 * 1024, 0x3F, 0, false);
+        /* Below everything there: the mixer and the shaping of bodies go first. */
+        if (s_fourth) s_map_thread = threadCreate(MapWorker, NULL, 32 * 1024, 0x3F, 3, false);
+        if (!s_map_thread) s_map_thread = threadCreate(MapWorker, NULL, 32 * 1024, 0x3F, 0, false);
         if (!s_map_thread) VitaLog("map: no thread");
     }
     if (s_map_thread) LightEvent_Signal(&s_map_event);
+    return s_map_thread != NULL;
+}
+extern "C" void PortMapSignal(void)
+{
+    __atomic_store_n(&s_map_wanted, 1, __ATOMIC_RELEASE);
+    BottomSignal();
 }
 static void MapStop(void)
 {
@@ -498,7 +514,6 @@ static void MapStop(void)
 }
 extern "C" void PortMapLock(int lock) { lock ? LightLock_Lock(&s_map_lock) : LightLock_Unlock(&s_map_lock); }
 extern "C" void PortMapAvailable(int there) { s_map_there = there; }
-static void PanelFill(PanelView *v);
 /* The bottom screen has one picture, and it is on show all the time: drawn there directly,
  * the paper was seen for a moment without its writing.  So all is drawn here, out of sight,
  * and only the columns that came out different go to the screen. */
@@ -520,22 +535,39 @@ static void ShowCanvas(void)
         if (first < 0) first = x;
         last = x;
     }
-    if (first >= 0) GSPGPU_FlushDataCache(to + first * 240, (last - first + 1) * 480);
+    if (first < 0) return;
+    svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)(to + first * 240), (last - first + 1) * 480); /* this core's own */
+    GSPGPU_FlushDataCache(to + first * 240, (last - first + 1) * 480);
 }
-extern "C" unsigned short *PortBottomBegin(void)
+static void PanelFill(PanelView *v);
+/* What the menu should look like, from the game's thread to that one. */
+struct PanelAsk { PanelView v; char note[64], say[64]; bool fresh, draw, map; };
+static PanelAsk  s_panel_ask;        /* under s_panel_lock */
+static PanelAsk  s_panel_now;        /* the bottom thread's own */
+static LightLock s_panel_lock = 1;
+static void PanelWork(void)
 {
-    RecursiveLock_Lock(&s_lock);
-    return s_map_up ? Canvas() : NULL;
+    LightLock_Lock(&s_panel_lock);
+    const bool fresh = s_panel_ask.fresh, draw = s_panel_ask.draw;
+    if (fresh) {
+        s_panel_now = s_panel_ask;
+        s_panel_ask.fresh = s_panel_ask.draw = false;
+    }
+    LightLock_Unlock(&s_panel_lock);
+    if (!fresh) return;
+    PanelView &v = s_panel_now.v;
+    if (v.note) v.note = s_panel_now.note;
+    if (v.say) v.say = s_panel_now.say;
+    if (!draw || s_map_stop) return;
+    PanelDraw(Canvas(), v);
+    ShowCanvas();
 }
+extern "C" unsigned short *PortBottomBegin(void) { return s_panel_now.map && !s_map_stop ? Canvas() : NULL; }
 extern "C" void PortBottomEnd(void)
 {
-    if (s_map_up) {
-        PanelView v;
-        PanelFill(&v);
-        PanelOverMap(Canvas(), v);
-        ShowCanvas();
-    }
-    RecursiveLock_Unlock(&s_lock);
+    if (!s_panel_now.map || s_map_stop) return;
+    PanelOverMap(Canvas(), s_panel_now.v);
+    ShowCanvas();
 }
 /* ---- the menu (port/panel_3ds.cpp draws it) ---------------------------------- */
 extern "C" int  PortFinderUp(void); /* miopan_input.cpp */
@@ -635,8 +667,10 @@ static void PanelFill(PanelView *v)
     static bool voices_there;
     if (osGetTime() >= voices_next) { voices_there = MioPan_UndubAvailable() != 0; voices_next = osGetTime() + 1000; }
     v->voices = voices_there ? MioPan_UndubGetEnabled() != 0 : -1;
-    v->rate10 = (int)(s_rate * 10.0f + 0.5f);
-    v->chip = s_chip_now;
+    if (s_page == kPageOptions || (s_page == kPageMap && s_map_there)) { /* only these show them */
+        v->rate10 = (int)(s_rate * 10.0f + 0.5f);
+        v->chip = s_page == kPageOptions ? s_chip_now : 0;
+    }
     v->sound = PortSoundState();
     v->ask = s_ask;
     if (osGetTime() < s_page_note_until) v->note = s_page_note;
@@ -651,7 +685,6 @@ static void PanelRefresh(void)
     static char      was_note[64], was_say[64];
     static bool      was_up;
     if (!s_panel_up) { was_up = false; return; }
-    RecursiveLock_Lock(&s_lock);
     PanelView v;
     PanelFill(&v);
     const bool words = strcmp(was_note, v.note ? v.note : "") != 0 || strcmp(was_say, v.say ? v.say : "") != 0;
@@ -659,17 +692,21 @@ static void PanelRefresh(void)
         const bool map = s_page == kPageMap && s_map_there && !s_ask;
         const bool tabs = !was_up || map != s_map_up || v.pressed != was.pressed || v.page != was.page || v.tap || was.tap;
         s_map_up = map;
-        if (!map || tabs) {
-            PanelDraw(Canvas(), v);
-            ShowCanvas();
-        }
+        LightLock_Lock(&s_panel_lock);
+        s_panel_ask.v = v;
+        snprintf(s_panel_ask.note, sizeof s_panel_ask.note, "%s", v.note ? v.note : "");
+        snprintf(s_panel_ask.say, sizeof s_panel_ask.say, "%s", v.say ? v.say : "");
+        s_panel_ask.map = map;
+        s_panel_ask.fresh = true;
+        if (!map || tabs) s_panel_ask.draw = true;
+        LightLock_Unlock(&s_panel_lock);
+        if (!BottomSignal()) PanelWork();
         if (map) s_map_again = true; /* and the map's thread paints under what lies on it */
         was = v;
         was_up = true;
         snprintf(was_note, sizeof was_note, "%s", v.note ? v.note : "");
         snprintf(was_say, sizeof was_say, "%s", v.say ? v.say : "");
     }
-    RecursiveLock_Unlock(&s_lock);
 }
 extern "C" void PortMapFrame(void) /* once a drawn picture, on the game's thread */
 {
@@ -895,12 +932,13 @@ static void ChooseWidth(float step, float drawn, float thought, float chip)
     {
         return; /* the last change is still on its way through */
     }
-    const auto beats = [&](float ms) {
+    const auto beats = [&](float ms, float work) {
         int n = 1;
-        while (n < 3 && (drawn + (n - 1) * thought > n * step * 0.97f || ms + 2.0f > n * step)) n++;
+        while (n < 3 && (work + (n - 1) * thought > n * step * 0.97f || ms + 2.0f > n * step)) n++;
         return n;
     };
-    const int now = beats(chip), other = beats(s_narrow ? chip * 1.7f : chip * 0.62f);
+    /* The other width changes the processor's time too, by some 6% (tests 49 and 50 on a console). */
+    const int now = beats(chip, drawn), other = beats(s_narrow ? chip * 1.7f : chip * 0.62f, s_narrow ? drawn * 1.06f : drawn * 0.94f);
     if (!s_narrow)
     {
         for_narrow = other < now ? for_narrow + 1 : 0;
@@ -1014,7 +1052,7 @@ static void WatchStep(u32 buttons)
         const u64 chip = __atomic_load_n(&g_chip_since, __ATOMIC_RELAXED);
         FILE *f = fopen(DATA_DIR "stuck.txt", "w");
         if (f) {
-            fprintf(f, "test 51: no step for ten seconds (this can also be slow loading)\n");
+            fprintf(f, "test 52: no step for ten seconds (this can also be slow loading)\n");
             fprintf(f, "step %u, the game was at: %s\n", at, port_where);
             fprintf(f, "drawing core: call %08lx, %lu words waiting\n", (unsigned long)running, (unsigned long)left);
             fprintf(f, "graphics chip: %s", chip ? "being waited for, " : "not being waited for\n");
@@ -1090,6 +1128,7 @@ extern "C" unsigned char PortStickValue(int i)
 static void Fatal(const char *why)
 {
     s_panel_up = false;
+    s_map_stop = true; /* nothing more on the bottom screen but what follows */
     consoleClear();
     VitaLog("STOPPED: %s", why);
     VitaLog("Press START to exit.");
@@ -1239,7 +1278,6 @@ extern "C" int  MioPan_VblankShutdown(void); /* sdk/libgraph.cpp */
 /* Only a question for the log: will this console run a thread of ours on its
  * fourth core? Nothing is moved there yet. */
 static volatile int s_fourth_ran = -1;
-static bool s_fourth; /* there is a fourth core to use */
 static void FourthProbe(void *) { s_fourth_ran = (int)svcGetProcessorID(); }
 static void AskForFourthCore(void)
 {
@@ -1276,12 +1314,13 @@ void MioPan_LogInit(void)
     std::set_terminate(Terminate);
     bool n3ds = false; APT_CheckNew3DS(&n3ds);
     osSetSpeedupEnable(true);
-    VitaLog("Fatal Frame II 3DS, test 51 (no false alarm about damaged files)");
+    VitaLog("Fatal Frame II 3DS, test 52 (the fourth core shapes the bodies)");
     VitaLog("built %s %s, %s", __DATE__, __TIME__, n3ds ? "New 3DS" : "OLD 3DS");
     VitaLog("log: %s", s_log ? "sdmc:/fatalframe2/log.txt" : "FAILED TO OPEN");
     VitaLogMemory("boot");
     VitaLog("started from: %s", envIsHomebrew() ? "a .3dsx" : "the HOME menu (.cia)");
     if (n3ds) AskForFourthCore();
+    if (s_fourth) VitaLog("shaping bodies: %s", ShapeCoreStart() ? "on the fourth core" : "no thread for it");
     void *probe = malloc(33 * 1024 * 1024);
     if (!probe) Fatal("not enough memory for the game. Send log.txt.");
     free(probe);
@@ -1472,6 +1511,7 @@ int MioPan_RmlGameFilesTick(void)
         MapStop();
         TapWatchStop();
         DrawCoreStop();
+        ShapeCoreStop();
         GfxFinish();
         PresentStop();
         VitaLog("drawing stopped");
