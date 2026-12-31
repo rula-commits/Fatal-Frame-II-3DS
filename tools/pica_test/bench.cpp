@@ -6,6 +6,7 @@
 #include "../../port/present_3ds.h"
 #include <3ds.h>
 #include <sys/mman.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -91,6 +92,50 @@ static void Look(float *v, const float *e, const float *t, float *fw = nullptr) 
     for (int c = 0; c < 3; c++) v[12 + c] = -(e[0] * v[c] + e[1] * v[4 + c] + e[2] * v[8 + c]); }
 static GfxLights Flat() { GfxLights l{}; l.reg[0][0] = l.reg[0][1] = l.reg[0][2] = 12; l.reg[0][3] = 255; l.reg[1][1] = -0.6f; l.reg[1][0] = 0.5f; l.reg[1][2] = -0.6f; for (int k = 0; k < 3; k++) l.reg[7][k] = 90; return l; }
 
+// The ways of saving time (GfxSetFast) must leave the picture as it is: a room in many pieces, two figures in
+// six parts each, all kinds of lamps, shadows, a view that has some of the room behind it.
+struct Piece { GfxTex *t; unsigned id; int fv, nv, fi, ni, origin; const u8 *c; GfxLights l; };
+static void RunPiece(void *w) { const Piece &p = *(const Piece *)w; static const float same[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    GfxNowSetLights(&p.l); GfxNowStaticDraw(p.t, same, p.id, p.fv, p.nv, p.fi, p.ni, p.c, p.origin); }
+static int Speed(GfxTex *wood, Mesh *parts, const Mesh &her, const char *dir) {
+    static const float same[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    int bad = 0; std::vector<Pic> out; unsigned first = 0;
+    static const int kWays[6] = {0, GFX_JOIN, GFX_CULL, GFX_JOIN | GFX_CULL, GFX_LIGHT, 7};
+    for (int way = 0; way < 6; way++) for (int again = 0; again < 2; again++) { // twice: the first picture after a change, and the next
+        GfxSetFast(kWays[way]); g_sent = g_noted = g_tris = 0; GfxSetWide(0); GfxBeginFrame();
+        float view[16], proj[16] = {}; const float eye[3] = {-380, -520, -350}, at[3] = {140, -60, 180}; Look(view, eye, at);
+        const float n = 10, f = 6000, h = 1.55f; proj[0] = h * 0.75f; proj[5] = -h; proj[10] = -n / (f - n); proj[11] = 1; proj[14] = f * n / (f - n);
+        GfxSetCamera(view, proj); GfxSetBlend(0x44); GfxSetDepthWrite(true); const float fog[4] = {60, 255, 40, 200000}; GfxSetFog(true, fog, 0x201810);
+        GfxLights L = Flat(); const auto put = [&](int r, float x, float y, float z, float w = 0) { L.reg[r][0] = x; L.reg[r][1] = y; L.reg[r][2] = z; L.reg[r][3] = w; };
+        put(2, -0.8f, -0.6f, 0); put(3, 0.1f, -0.7f, 0.7f); put(4, 0.3f, -0.9f, -0.3f); put(5, -0.6f, -0.6f, -0.5f); put(6, 0, -1, 0);
+        put(8, 40, 10, 5); put(9, 0, 12, 50); put(10, 60, 60, 40); put(11, 0, 30, 0); put(12, 25, 0, 25);
+        GfxLights far = L; L.spot = 1; put(13, -200, -500, -100); put(16, 0.4f, 0.8f, 0.4f); put(19, 150, 120, 90); put(22, 40, 40, 40); put(25, 60000, 0.5f, 2);
+        GfxLights near = L; L.point = 1; put(28, 300, -200, 100); put(30, 100, -100, 0); put(31, 120, 60, 20); put(33, 0, 60, 90); put(36, 9000, 0, 0); put(38, 7000, 0, 0);
+        const GfxLights all = L;
+        const auto room = [&](Mesh &m, int quads) { for (int q = 0; q < (int)m.v.size() / 4; q += quads) { const int c4 = std::min(quads, (int)m.v.size() / 4 - q);
+                int origin; u8 *c = GfxRoomColours(m.id, q * 4, c4 * 4, &origin); for (int i = 0; i < c4 * 4; i++) { c[i * 4] = 30 + (q * 7 & 31); c[i * 4 + 1] = 30; c[i * 4 + 2] = 28 + (i & 3); c[i * 4 + 3] = 255; }
+                Piece *p = (Piece *)GfxJob(RunPiece, sizeof(Piece)); *p = {wood, m.id, q * 4, c4 * 4, q * 6, c4 * 6, origin, c, q / quads % 9 < 6 ? far : q / quads % 9 < 8 ? near : all}; GfxJobSend(); } };
+        room(parts[0], 20); room(parts[1], 2); room(parts[2], 3); room(parts[3], 6); room(parts[2], 2); // one of them twice, with other colours
+        const auto figure = [&](int who, bool cast) { float place[16]; memcpy(place, same, 64); place[12] = who ? 170 : -120; place[14] = who ? 180 : 60;
+            for (int b = 0; b < 6; b++) { if (b == 4) place[13] = -30; GfxVtx *v; u16 *ix; s8 *nn; int base; if (!GfxMeshAlloc(24, 36, !cast, &v, &ix, &nn, &base)) { bad++; return; }
+                for (int i = 0; i < 24; i++) { const GfxStaticVtx &q = her.v[b * 24 + i]; v[base + i] = {q.x, q.y, q.z, 0, 0, 40, (u8)(who ? 20 : 25), (u8)(20 + b), 255}; if (!cast) memcpy(nn + (base + i) * 4, &her.n[(b * 24 + i) * 4], 4); }
+                for (int i = 0; i < 36; i++) ix[i] = her.i[b * 36 + i] - b * 24 + base;
+                if (cast) GfxShadowCast(place, v, ix, 36); else { GfxSetLights(who ? &all : &far); GfxDrawMesh(b == 2 ? wood : nullptr, place, v, ix, 36, nn); } } };
+        const float mid[3] = {-120, -195, 60}, sun[3] = {-0.5f, -0.75f, -0.45f}; float e2[3]; for (int k = 0; k < 3; k++) e2[k] = mid[k] + sun[k] * 1000;
+        float lv[16], lp[16] = {}; Look(lv, e2, mid); lp[0] = 1 / 230.0f; lp[5] = -1 / 230.0f; lp[10] = -1 / 4000.0f; lp[14] = 1; lp[15] = 1;
+        GfxSetCamera(lv, lp); GfxShadowBegin(); figure(0, true); GfxShadowEnd(); GfxSetCamera(view, proj);
+        float d = 0; for (int k = 0; k < 3; k++) d += sun[k] * (mid[k] + sun[k] * 40);
+        const float plane[4] = {-sun[0], -sun[1], -sun[2], d}; GfxShadowLight(0.7f, plane, sun);
+        for (int q = 0; q < 1024; q += 20) { const int c4 = std::min(20, 1024 - q); GfxShadowDraw(same, parts[0].id, q * 4, c4 * 4, q * 6, c4 * 6); }
+        GfxShadowsDone(); figure(0, false); figure(1, false);
+        GfxVtx *q = GfxTriangles(nullptr, false, false, 6, 0); static const float c6[6][2] = {{45, 5}, {105, 5}, {45, 12}, {45, 12}, {105, 5}, {105, 12}}; for (int i = 0; i < 6; i++) q[i] = {c6[i][0], c6[i][1], 0.5f, 0, 0, 200, 60, 50, 255};
+        GfxEndFrame(); out.push_back(Grab(g_shown, 240, g_rows, true)); if (way == 0 && !again) first = g_sent;
+        int most = 0; long off = 0; for (size_t i = 0; i < out[0].p.size(); i++) { const int e = abs(out.back().p[i] - out[0].p[i]); most = std::max(most, e); off += e > 0; }
+        printf("way %d: %u draws asked for, %u made, %u triangles; %ld numbers differ, by %d at most\n", kWays[way], g_noted, g_sent, g_tris, off, most);
+        if (most > (kWays[way] & GFX_LIGHT ? 3 : 0)) { puts("the picture changed"); bad++; }
+        if (kWays[way] == 7 && g_sent * 2 > first) { puts("too few draws were joined"); bad++; } }
+    Save((std::string(dir) + "/speed_old.ppm").c_str(), out[0]); Save((std::string(dir) + "/speed_new.ppm").c_str(), out.back()); GfxSetFast(7); return bad; }
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "."; char name[256];
     g_vram = (u8 *)mmap((void *)0x1F000000, 6u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); /* citro3d looks at the address */
@@ -144,6 +189,7 @@ int main(int argc, char **argv) {
     for (int w = 0; w < 2; w++) { const Pic &a = out[w * 3], &b = out[w * 3 + 1]; if (b.p != out[w * 3 + 2].p) { puts("leaving triangles out changed the picture"); bad++; } long darker = 0, lighter = 0; for (size_t i = 0; i < a.p.size(); i++) { darker += b.p[i] + 3 < a.p[i]; lighter += b.p[i] > a.p[i] + 3; }
         printf("%s: %.1f%% darker, %ld lighter\n", w ? "wide" : "normal", 100.0 * darker / a.p.size(), lighter); if (darker == 0 || lighter > 0) bad++;
         const int px = a.w * 0.434f, py = 110; if (memcmp(&a.p[(py * a.w + px) * 3], &b.p[(py * a.w + px) * 3], 3)) { puts("the figure changed colour"); bad++; } }
+    g_shadow_whole = 0; bad += Speed(&wood, parts, her, dir);
     Save((std::string(dir) + "/map.ppm").c_str(), Grab(g_vram, 8, 8, false));
     for (auto &m : g_gpu.missing()) printf("not modelled: %s\n", m.c_str());
     for (auto &m : g_gpu.broken()) { printf("BREAKS A CHIP RULE: %s\n", m.c_str()); bad++; }

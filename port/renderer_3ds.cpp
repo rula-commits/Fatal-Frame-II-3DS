@@ -542,7 +542,7 @@ struct RoomJob
     GfxTex         *tex;
     uint8_t        *colours;
     unsigned        mesh;
-    int             first_vertex, vertex_count, first_index, index_count, lit, has_world, ready;
+    int             first_vertex, vertex_count, first_index, index_count, lit, has_world, ready, origin, lamps; /* lamps: new ones; else the last job's stand */
     float           world[16];
     MioPanLightState lights;
     float           rgba[1][4]; /* vertex_count of them */
@@ -561,13 +561,13 @@ void DrawRoom(void *what)
         colours[i * 4 + 3] = MeshByte<510>(&c[3]);
     }
     static GfxLights filled;
-    if (job.lit)
+    if (job.lit && job.lamps)
     {
         FillLights(&filled, job.lights);
     }
     GfxNowSetLights(job.lit ? &filled : nullptr);
     GfxNowStaticDraw(job.tex, job.has_world ? job.world : nullptr, job.mesh, job.first_vertex,
-                     job.vertex_count, job.first_index, job.index_count, colours);
+                     job.vertex_count, job.first_index, job.index_count, colours, job.origin);
 }
 
 /* A normal as four signed bytes; only its direction matters. */
@@ -699,32 +699,33 @@ void DrawStream()
     {
         return;
     }
-    GfxVtx   *v = (GfxVtx *)GfxFrameAlloc(n * sizeof(GfxVtx));
-    uint16_t *idx = (uint16_t *)GfxFrameAlloc(count * 2);
-    if (v == nullptr || idx == nullptr)
+    GfxVtx   *v;
+    uint16_t *idx;
+    int8_t   *normals;
+    int       base;
+    const bool lit = s_mesh.lit && !Casting();
+    if (!GfxMeshAlloc((int)n, (int)count, lit, &v, &idx, &normals, &base))
     {
         return;
     }
-    memcpy(v, s_mesh.vertices.data(), n * sizeof(GfxVtx));
+    memcpy(v + base, s_mesh.vertices.data(), n * sizeof(GfxVtx));
     for (size_t i = 0; i < count; i++)
     {
         const uint32_t k = s_mesh.indexed ? s_mesh.indices[i] : (uint32_t)i;
-        idx[i] = (uint16_t)(k < n ? k : 0);
+        idx[i] = (uint16_t)(base + (k < n ? k : 0));
     }
     if (Casting())
     {
         GfxShadowCast(s_mesh.has_world ? s_mesh.world : nullptr, v, idx, (int)count);
         return;
     }
-    int8_t *normals = nullptr;
-    if (s_mesh.lit)
+    if (lit)
     {
-        normals = (int8_t *)GfxFrameAlloc(n * 4);
-        if (normals == nullptr || s_mesh.normals.size() != n * 4)
+        if (s_mesh.normals.size() != n * 4)
         {
             return;
         }
-        memcpy(normals, s_mesh.normals.data(), n * 4);
+        memcpy(normals + base * 4, s_mesh.normals.data(), n * 4);
     }
     GfxSetLights(s_mesh.lit ? &s_mesh.lights : nullptr);
     GfxDrawMesh(s_mesh.tex, s_mesh.has_world ? s_mesh.world : nullptr, v, idx, (int)count,
@@ -751,12 +752,14 @@ bool PortStreamBegin(PortStream *s, const void *tex0, const void *held, int vert
     {
         s->tex = MeshTexture((const sceGsTex0 *)tex0, held, &s->us, &s->vs);
     }
-    s->v = (GfxVtx *)GfxFrameAlloc((uint32_t)vertices * sizeof(GfxVtx));
-    s->idx = (uint16_t *)GfxFrameAlloc((uint32_t)indices * 2);
-    s->normals = lit ? (int8_t *)GfxFrameAlloc((uint32_t)vertices * 4) : nullptr;
-    return s->v != nullptr && s->idx != nullptr && (!lit || s->normals != nullptr);
+    return GfxMeshAlloc(vertices, indices, lit, &s->v, &s->idx, &s->normals, &s->base);
 }
 
+#ifdef PORT_VERIFY
+void PortVerify(int what, bool same);
+#endif
+unsigned        port_lights_count = 1; /* up when the game's lamps are read again (miopan_graph3d.cpp) */
+static unsigned kept_stamp = 1;
 void PortStreamDraw(const PortStream *s, const float *world, const void *lights, int vertices,
                     int indices)
 {
@@ -773,8 +776,28 @@ void PortStreamDraw(const PortStream *s, const float *world, const void *lights,
     }
     if (lights != nullptr)
     {
-        FillLights(&s_mesh.lights, *(const MioPanLightState *)lights);
-        GfxSetLights(&s_mesh.lights);
+        /* The lamps' numbers stand while nothing wrote them (port_lights_count). */
+        static GfxLights kept;
+        static unsigned  count;
+        static float     fill;
+        const float      now = PortFillLight();
+#ifdef PORT_VERIFY
+        if (count == port_lights_count && fill == now)
+        {
+            static GfxLights fresh;
+            FillLights(&fresh, *(const MioPanLightState *)lights);
+            fresh.reg[7][3] = kept.reg[7][3]; /* no program reads it */
+            PortVerify(2, memcmp(&fresh, &kept, sizeof(kept)) == 0);
+        }
+#endif
+        if (count != port_lights_count || fill != now)
+        {
+            FillLights(&kept, *(const MioPanLightState *)lights);
+            count = port_lights_count;
+            fill = now;
+            kept_stamp++;
+        }
+        GfxSetLightsStamped(&kept, kept_stamp);
     }
     else
     {
@@ -788,7 +811,74 @@ void PortStreamDraw(const PortStream *s, const float *world, const void *lights,
 /* Is a unit's box wholly off the screen?  1 = skip it, 0 = seen, -1 = unknown.
  * Skipping saves its lighting, which is the slow part. */
 extern "C" int port_draw_all;
-int VitaUnitCulled(const float *world, const float *b)
+/* A box against planes, all at once: for each plane, how far the box's middle is
+ * and how far it reaches from there.  The same answer as asking for its eight
+ * corners.  The planes in a shape's own space are kept while its place stays. */
+struct Sides
+{
+    bool     known, placed;
+    unsigned view;
+    float    world[16];
+    int      n;
+    float    at[6][4], reach[6][3];
+};
+static unsigned s_view_count = 1, s_shadow_count = 1; /* up with every new camera, or lamp */
+
+static bool SidesKept(Sides &s, const float *world, unsigned view)
+{
+    if (s.known && s.view == view && s.placed == (world != nullptr) &&
+        (world == nullptr || memcmp(s.world, world, sizeof(s.world)) == 0))
+    {
+        return true;
+    }
+    s.known = true;
+    s.view = view;
+    s.placed = world != nullptr;
+    if (world != nullptr)
+    {
+        memcpy(s.world, world, sizeof(s.world));
+    }
+    s.n = 0;
+    return false;
+}
+/* What is inside is not below 0; p in the world's space. */
+static void AddSide(Sides &s, const float *p)
+{
+    float *const q = s.at[s.n];
+    for (int i = 0; i < 4; i++)
+    {
+        const float *w = s.world + i * 4;
+        q[i] = s.placed ? w[0] * p[0] + w[1] * p[1] + w[2] * p[2] + w[3] * p[3] : p[i];
+    }
+    for (int i = 0; i < 3; i++)
+    {
+        s.reach[s.n][i] = fabsf(q[i]);
+    }
+    s.n++;
+}
+static bool WhollyOut(const Sides &s, const float *b)
+{
+    const float x = (b[0] + b[3]) * 0.5f, y = (b[1] + b[4]) * 0.5f, z = (b[2] + b[5]) * 0.5f;
+    const float rx = fabsf(b[3] - b[0]) * 0.5f, ry = fabsf(b[4] - b[1]) * 0.5f, rz = fabsf(b[5] - b[2]) * 0.5f;
+    for (int i = 0; i < s.n; i++)
+    {
+        const float *a = s.at[i], *r = s.reach[i];
+        if (a[0] * x + a[1] * y + a[2] * z + a[3] + r[0] * rx + r[1] * ry + r[2] * rz < 0.0f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+#ifdef PORT_VERIFY
+void PortVerify(int what, bool same)
+{
+    static unsigned n[4], bad[4];
+    n[what]++;
+    if (!same) bad[what]++;
+    if (n[what] % 20000 == 0) VitaLog("verify %d: %u asked, %u differ", what, n[what], bad[what]);
+}
+static int OldUnitCulled(const float *world, const float *b)
 {
     if (!s_camera_set || b == nullptr || port_draw_all != 0)
     {
@@ -831,13 +921,9 @@ int VitaUnitCulled(const float *world, const float *b)
         if (cz < 0.0f) here |= 32;
         outside &= here;
     }
-    if (port_report >= 2 && outside != 0) port_skipped++;
     return outside != 0 ? 1 : 0;
 }
-
-/* Can the shadow not reach this box?  Beside the light's picture, or all of it on
- * the lamp's side of the character. */
-bool PortShadowMisses(const float *world, const float *b)
+static bool OldShadowMisses(const float *world, const float *b)
 {
     if (!s_shadow_live || s_shadow_dark <= 0.0f)
     {
@@ -871,6 +957,72 @@ bool PortShadowMisses(const float *world, const float *b)
         outside &= here;
     }
     return outside != 0;
+}
+#endif
+int VitaUnitCulled(const float *world, const float *b)
+{
+    if (!s_camera_set || b == nullptr || port_draw_all != 0)
+    {
+        return -1;
+    }
+    static Sides sides;
+    if (!SidesKept(sides, world, s_view_count))
+    {
+        /* Depth runs 0 (far) to w (near). */
+        const float *m = s_view_projection;
+        static const float kSign[6][3] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+        for (int k = 0; k < 6; k++)
+        {
+            float p[4];
+            for (int i = 0; i < 4; i++)
+            {
+                const float *c = m + i * 4;
+                p[i] = kSign[k][0] * c[0] + kSign[k][1] * c[1] + kSign[k][2] * c[2] + (k < 5 ? c[3] : 0.0f);
+            }
+            AddSide(sides, p);
+        }
+    }
+    const int out = WhollyOut(sides, b);
+#ifdef PORT_VERIFY
+    PortVerify(0, out == OldUnitCulled(world, b));
+#endif
+    if (port_report >= 2 && out != 0) port_skipped++;
+    return out;
+}
+
+/* Can the shadow not reach this box?  Beside the light's picture, or all of it on
+ * the lamp's side of the character. */
+bool PortShadowMisses(const float *world, const float *b)
+{
+    if (!s_shadow_live || s_shadow_dark <= 0.0f)
+    {
+        return true;
+    }
+    if (b == nullptr)
+    {
+        return false;
+    }
+    static Sides sides;
+    if (!SidesKept(sides, world, s_shadow_count))
+    {
+        const float *m = s_shadow_clip;
+        for (int k = 0; k < 4; k++)
+        {
+            const float sign = (k & 1) ? 1.0f : -1.0f;
+            float p[4];
+            for (int i = 0; i < 4; i++)
+            {
+                p[i] = sign * m[i * 4 + (k >> 1)] + m[i * 4 + 3];
+            }
+            AddSide(sides, p);
+        }
+        AddSide(sides, s_shadow_plane);
+    }
+    const bool out = WhollyOut(sides, b);
+#ifdef PORT_VERIFY
+    PortVerify(1, out == OldShadowMisses(world, b));
+#endif
+    return out;
 }
 /* The same for a block's eight corners, before any of it is looked at (gra3dShadow.c). */
 int VitaBlockUnshadowed(const float *world, const float (*c)[4])
@@ -1284,6 +1436,7 @@ void MioPan_RendererSet3DViewProjection(const float *view, const float *projecti
                     view[row * 4 + 3] * projection[12 + col];
             }
         }
+        s_view_count++;
         GfxSetCamera(view, projection);
         s_camera_set = true;
         s_z_known = projection[11] != 0.0f;
@@ -1673,7 +1826,8 @@ static int DrawResident(unsigned int mesh, unsigned int first_vertex,
     MioPanProfileScope scope(MIOPAN_PROFILE_RENDERER_RECORD);
     float us, vs; /* room textures are powers of two: st map straight across */
     GfxTex *tex = MeshTexture(tex0, texture, &us, &vs);
-    uint8_t *colours = (uint8_t *)GfxFrameAlloc(vertex_count * 4);
+    int      origin;
+    uint8_t *colours = GfxRoomColours(mesh, (int)first_vertex, (int)vertex_count, &origin);
     if (colours == nullptr)
     {
         return 1;
@@ -1704,6 +1858,7 @@ static int DrawResident(unsigned int mesh, unsigned int first_vertex,
     job->tex = tex;
     job->colours = colours;
     job->mesh = mesh;
+    job->origin = origin;
     job->first_vertex = (int)first_vertex;
     job->vertex_count = (int)vertex_count;
     job->first_index = (int)first_index;
@@ -1716,7 +1871,16 @@ static int DrawResident(unsigned int mesh, unsigned int first_vertex,
     }
     if (lights != nullptr)
     {
-        memcpy(&job->lights, lights, sizeof(job->lights));
+        static unsigned count;
+        static float    fill;
+        const float     now = PortFillLight();
+        job->lamps = count != port_lights_count || fill != now;
+        if (job->lamps)
+        {
+            memcpy(&job->lights, lights, sizeof(job->lights));
+            count = port_lights_count;
+            fill = now;
+        }
     }
     job->ready = rgba8 != nullptr;
     if (floats != 0)
@@ -2037,6 +2201,7 @@ void MioPan_RendererShadowEndCaster(void)
     if (s_caster_depth == 0 && s_shadow_live)
     {
         memcpy(s_shadow_clip, s_view_projection, sizeof(s_shadow_clip)); /* the light's, still */
+        s_shadow_count++;
         GfxShadowEnd();
     }
 }
@@ -2060,6 +2225,7 @@ void MioPan_RendererShadowSetStrength(float dark)
 void MioPan_RendererShadowSetProjector(const float *plane, const float *to_light, const float *)
 {
     memcpy(s_shadow_plane, plane, sizeof(s_shadow_plane));
+    s_shadow_count++;
     for (int i = 0; i < 4; i++)
     {
         if (NotFinite(&plane[i]) || (i < 3 && NotFinite(&to_light[i])))

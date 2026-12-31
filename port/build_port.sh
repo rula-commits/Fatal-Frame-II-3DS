@@ -2,6 +2,7 @@
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 O=$P/obj/game2
 mkdir -p $O
+set -e # an old file must not be linked in place of one that failed
 arm-none-eabi-gcc $CFL -std=gnu11 -O3 -g -c $P/port/present_3ds.c -o $O/port_present_3ds.o
 arm-none-eabi-gcc $CFL -std=gnu11 -O3 -g -c $P/port/fast_3ds.c -o $O/port_fast_3ds.o
 arm-none-eabi-gcc $CFL -std=gnu11 -O2 -g -Wall -c $P/port/draw_core_3ds.c -o $O/port_draw_core_3ds.o

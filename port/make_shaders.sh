@@ -1,7 +1,7 @@
 #!/bin/bash
 # make_shaders.sh picasso: assembles shaders/*.v.pica into the headers the game is built with
 cd "$(dirname "$0")" || exit 1
-for n in quad mesh mesh_lit shadow; do
+for n in quad mesh mesh_lit mesh_quick shadow; do
     "$1" -o /tmp/$n.$$.shbin shaders/$n.v.pica || exit 1
     python3 -I - $n /tmp/$n.$$.shbin shaders/$n.v.pica <<'P' || exit 1
 import collections, re, sys

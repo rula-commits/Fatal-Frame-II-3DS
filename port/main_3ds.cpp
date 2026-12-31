@@ -563,6 +563,7 @@ static void SavePanel(void)
     OneWord(PANEL_FILE, text);
 }
 #include "demo_3ds.inc"
+#include "speed_3ds.inc"
 
 static void CircleRead(circlePosition *c)
 {
@@ -630,7 +631,10 @@ static void PanelFill(PanelView *v)
     v->shadows = s_shadows;
     v->bright = s_bright;
     v->aim = MioPan_InputGetGyroLook() != 0;
-    v->voices = MioPan_UndubAvailable() ? MioPan_UndubGetEnabled() != 0 : -1;
+    static u64  voices_next; /* asking goes through the whole list of files */
+    static bool voices_there;
+    if (osGetTime() >= voices_next) { voices_there = MioPan_UndubAvailable() != 0; voices_next = osGetTime() + 1000; }
+    v->voices = voices_there ? MioPan_UndubGetEnabled() != 0 : -1;
     v->rate10 = (int)(s_rate * 10.0f + 0.5f);
     v->chip = s_chip_now;
     v->sound = PortSoundState();
@@ -747,6 +751,7 @@ static void PanelAct(int id)
     case kBack: s_page = kPageGame; break;
     case kReport: port_report = 1; PageNote("Looking..."); break;
     case kDemo: DemoStart(); break;
+    case kSpeed: TrialStart(); break;
     case kTitle_:
         if (const char *why = PortTitleBlocked()) PageNote(why);
         else s_ask = 1;
@@ -886,13 +891,13 @@ static void ChooseWidth(float step, float drawn, float thought, float chip)
 {
     static int for_narrow, for_wide, since = 1000, wait = 45;
     since++;
-    if (s_wide != 2 || since < 12)
+    if (s_wide != 2 || since < 12 || s_trial.on)
     {
         return; /* the last change is still on its way through */
     }
     const auto beats = [&](float ms) {
         int n = 1;
-        while (n < 3 && (drawn + (n - 1) * thought > n * step * 0.94f || ms + 2.0f > n * step)) n++;
+        while (n < 3 && (drawn + (n - 1) * thought > n * step * 0.97f || ms + 2.0f > n * step)) n++;
         return n;
     };
     const int now = beats(chip), other = beats(s_narrow ? chip * 1.7f : chip * 0.62f);
@@ -929,6 +934,7 @@ static void ChooseBeat(float ms, int fields)
     waited += w; screen += p;
     ms -= (float)((w < p ? w : p) * 64.0 * 1000.0 / SYSCLOCK_ARM11);
 
+    TrialStep(ms);
     if (ms > 500.0f) return; /* loading */
     if (port_skip_draw) {
         thought += (ms - thought) * 0.2f;
@@ -947,8 +953,9 @@ static void ChooseBeat(float ms, int fields)
     ChooseWidth(step, drawn, thought, chip);
     int want = 1;
     /* Going faster asks for a little room to spare, or it would not last. */
-    while (want < 3 && (drawn + (want - 1) * thought > want * step * (want < s_every ? 0.94f : 0.98f) ||
+    while (want < 3 && (drawn + (want - 1) * thought > want * step * (want < s_every ? 0.97f : 0.99f) ||
                         chip + 2.0f > want * step)) want++;
+    if (s_trial.on && !kTrials[s_trial.at].free) want = 2;
     static int patience = 6, held;
     held++;
     if (want > s_every) {
@@ -1007,7 +1014,7 @@ static void WatchStep(u32 buttons)
         const u64 chip = __atomic_load_n(&g_chip_since, __ATOMIC_RELAXED);
         FILE *f = fopen(DATA_DIR "stuck.txt", "w");
         if (f) {
-            fprintf(f, "test 47: no step for ten seconds (this can also be slow loading)\n");
+            fprintf(f, "test 51: no step for ten seconds (this can also be slow loading)\n");
             fprintf(f, "step %u, the game was at: %s\n", at, port_where);
             fprintf(f, "drawing core: call %08lx, %lu words waiting\n", (unsigned long)running, (unsigned long)left);
             fprintf(f, "graphics chip: %s", chip ? "being waited for, " : "not being waited for\n");
@@ -1269,7 +1276,7 @@ void MioPan_LogInit(void)
     std::set_terminate(Terminate);
     bool n3ds = false; APT_CheckNew3DS(&n3ds);
     osSetSpeedupEnable(true);
-    VitaLog("Fatal Frame II 3DS, test 47 (shadows as dark as on the PS2)");
+    VitaLog("Fatal Frame II 3DS, test 51 (no false alarm about damaged files)");
     VitaLog("built %s %s, %s", __DATE__, __TIME__, n3ds ? "New 3DS" : "OLD 3DS");
     VitaLog("log: %s", s_log ? "sdmc:/fatalframe2/log.txt" : "FAILED TO OPEN");
     VitaLogMemory("boot");
@@ -1446,6 +1453,7 @@ int MioPan_RmlGameFilesTick(void)
     hidScanInput();
     port_where = "the menu";
     DemoTick();
+    TrialTick();
     TouchPanel();
     SliderZoom();
     port_where = "saving a photo";

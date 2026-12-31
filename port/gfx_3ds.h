@@ -118,6 +118,23 @@ struct GfxLights
 /* NULL: the colours given are the colours drawn.  Otherwise the chip lights
  * each vertex, adding to the colour given, and draws need normals. */
 void GfxSetLights(const GfxLights *lights);
+/* The same; two calls with one stamp have the same lights. */
+void GfxSetLightsStamped(const GfxLights *lights, unsigned stamp);
+
+/* Ways of saving time, together or alone; from the next picture. */
+enum { GFX_JOIN = 1, /* shapes with nothing changed in between are one draw */
+       GFX_CULL = 2, /* parts of a room that are off the picture are left out */
+       GFX_LIGHT = 4, /* the shorter lighting program */
+       /* for the speed test only: what does the chip's time go to? */
+       GFX_NO_DOTS = 8,   /* shapes are worked out, but only a corner is painted */
+       GFX_NO_TEX = 16, GFX_NO_MIST = 32, GFX_NO_BRIGHT = 64, GFX_NO_PEOPLE = 128, GFX_NO_ROOMS = 256 };
+void GfxSetFast(int parts);
+int  GfxFast(void);
+extern unsigned g_sent, g_noted, g_tris; /* draws the chip got, draws asked for, triangles; set to none */
+extern unsigned g_sent_all, g_tris_all;  /* the same, never set to none */
+extern uint32_t g_chip_idle_all;         /* waiting for the chip, system ticks / 64 */
+bool GfxMeshAlloc(int vertices, int indices, bool lit, GfxVtx **v, uint16_t **idx, int8_t **normals, int *base);
+uint8_t *GfxRoomColours(unsigned mesh, int first_vertex, int vertices, int *origin);
 
 /* Per-frame memory the graphics chip can read, or NULL. */
 void *GfxFrameAlloc(uint32_t bytes);
@@ -153,5 +170,6 @@ void     GfxStaticRelease(unsigned id);
 void GfxStaticDraw(GfxTex *t, const float *world, unsigned id, int first_vertex, int vertex_count,
                    int first_index, int index_count, const uint8_t *colours);
 void GfxNowStaticDraw(GfxTex *t, const float *world, unsigned id, int first_vertex,
-                      int vertex_count, int first_index, int index_count, const uint8_t *colours);
+                      int vertex_count, int first_index, int index_count, const uint8_t *colours,
+                      int origin);
 }

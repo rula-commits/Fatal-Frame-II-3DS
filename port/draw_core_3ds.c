@@ -20,6 +20,8 @@ static Thread   s_thread;
 static LightEvent   s_work;
 static aptHookCookie s_hook;
 static uint32_t s_busy, s_waited; /* system ticks / 64 */
+static uint32_t s_busy_all;
+uint32_t DrawCoreBusy(void) { return __atomic_load_n(&s_busy_all, __ATOMIC_RELAXED); }
 
 static uint32_t Since(u64 t) { return (uint32_t)((svcGetSystemTick() - t) >> 6); }
 static uint32_t s_waited_all;
@@ -32,7 +34,11 @@ static void AddWait(u64 t)
 uint32_t DrawCoreWaited(void) { return s_waited_all; }
 
 /* From the drawing core: ticks / 64 it spent waiting for the screen or the chip. */
-void DrawCoreIdled(uint32_t d) { __atomic_sub_fetch(&s_busy, d, __ATOMIC_RELAXED); }
+void DrawCoreIdled(uint32_t d)
+{
+    __atomic_sub_fetch(&s_busy, d, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&s_busy_all, d, __ATOMIC_RELAXED);
+}
 
 void DrawCoreTakeStats(uint32_t *busy, uint32_t *waited)
 {
@@ -83,6 +89,7 @@ static void Run(void *unused)
                 looks++;
             }
             __atomic_add_fetch(&s_busy, (uint32_t)((slept - woke) >> 6), __ATOMIC_RELAXED);
+            __atomic_add_fetch(&s_busy_all, (uint32_t)((slept - woke) >> 6), __ATOMIC_RELAXED);
             __atomic_store_n(&s_idle, 1, __ATOMIC_SEQ_CST);
             /* one more look: a call sent before the line above woke nobody */
             if (tail == __atomic_load_n(&s_head, __ATOMIC_SEQ_CST) &&

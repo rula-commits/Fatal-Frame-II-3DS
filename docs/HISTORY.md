@@ -275,6 +275,68 @@ Found by running test 46 in the Azahar emulator with a small part of the game's 
   is all of it: `_CalcColor` halves a full light to 127 for that reason. The code taken over divided it by 255. In the first house: 0.25 before, 0.49 now.
 - Seen in the emulator: the shadows lie under the feet, where the overhead light puts them; the menu, the demo, and saving a photo work.
 
+## Test 48: fewer draws
+One picture of the slow hall in the first house was taken apart in the emulator: 569 draws and 32,780 corner points, the very numbers of the test 44
+console log (49.9 ms of chip time at 800, 14.5 pictures a second). Three quarters of the points are the two sisters, not the room. 310 of the draws
+followed one with nothing changed in between. CitroGX (chapter 10) puts a draw at up to 58 microseconds, whatever is in it.
+
+- **Joined draws** (`GFX_JOIN`): shapes are written one behind the other, so a draw that follows with the same state only raises the number of
+  indices in the command before it (`Joins` in `port/gfx_3ds.cpp`). Nothing is put in another order. Outlines for the shadows are joined too.
+- **Unseen parts** (`GFX_CULL`): the groups of 16 triangles of test 46 are asked for the picture as well. In that hall few are out of sight.
+- **Short lighting** (`GFX_LIGHT`, `mesh_quick.v.pica`): the three far lamps are worked out side by side, 19 steps instead of 39, and near lamps
+  without a colour are passed over one by one.
+- **Speed Test** on the Game page tries each by itself for three seconds, at 800 and at 400, and writes the figures to `speed.txt` and `log.txt`.
+- **In the emulator, that hall with shadows:** 605 draws before, 302 joined; the drawing core 24.1 ms before and 20.8 joined. Leaving out unseen
+  parts alone made it 25.8, for 323 triangles of 24,586. The game core needs 38.6 ms for a step with a picture (33.5 without shadows), over the
+  33.4 that 30 pictures allow, so it holds this hall at 15 whatever the chip does. The chip's gain is not measured: the emulator cannot.
+- `build_port.sh` stops at an error now. It went on before, and an old file was linked.
+- The bench draws a room in pieces, two figures, all kinds of lamps, and a shadow in every one of the ways, and no dot of the picture differs.
+
+## Test 49: less work for the game core
+The emulator was made to note, some 27,000 times a second, which function was running. In the slow hall of test 48:
+
+- **Shadow receivers:** a quicker path was there, written for the Vita, and switched off (`g_vitaOpt7`). It passes over room blocks out of the shadow's
+  reach before anything is worked out for them. The same 22 pieces and 409 triangles are darkened as before.
+- **Boxes against planes** (`Sides` in `port/renderer_3ds.cpp`): from the middle and half the size, with the planes kept while the shape's place is
+  the same, instead of eight corners each time.
+- **Lamps:** their numbers are taken over once, and again only when the game has written them (`port_lights_count`).
+- **Points of moving shapes** are written by the drawing core more often. The game core used to wait for them at the end of every model, and mostly
+  did them itself. Now it waits only before a face, cloth, or texture place of the same model is changed (`PortPackFenceWrite`), and at the end of the picture.
+- **Textures sent again** are compared by every fourth line from 4 KB on (it was 32 KB). The menu asks for the Japanese disc once a second.
+- **Checked** by running old and new side by side in the hall: 800,000 answers about boxes and lamps, and 145,000 shapes, none different.
+- **In the emulator, standing in that hall with shadows:** the game core 38.6 ms before and 30.8 now, and 29.9 pictures a second instead of 15.
+  In other views of the same place it was between 14 and 29. Not measured on a console, where memory is slower.
+
+## Test 50: what the console said about tests 48 and 49
+The speed test of test 49 on a console, standing in the slow hall (chip time a picture, at 15 pictures a second):
+
+| | 800 columns | 400 columns |
+| --- | --- | --- |
+| as in test 47 | 39.7 | 25.1 |
+| joined draws | 39.2 | |
+| short lighting | 39.1 | |
+| both, and unseen parts left out | 39.0 | 23.9 |
+| the same without shadows | 33.9 | 12.1 (at 26 pictures a second) |
+
+- **Joining draws was not worth what was hoped.** Half the draws are gone, for half a millisecond: a draw costs the chip little here. The
+  drawing core saves about one millisecond.
+- **Leaving out unseen parts** cost the drawing core 1.5 ms and saved the chip nothing. It is off now.
+- **The game core** needs 31.5 ms at 400 columns. The rule for going to 30 pictures asked
+  for 31.4. It asks for 32.4 now.
+- **The speed test** now leaves out parts of the picture one at a time, at an even 15 pictures a second, to find what makes 800 columns dear.
+
 ## Icon and banner of your own
 `FF2_ICON=square.png` (and `FF2_BANNER=wide.png`, if the top screen is to have a picture of its own) with `cia/make_cia.py` puts your own pictures on the icon and the top screen.
 Do not release one made from the game's art.
+
+## Test 51: "the file unpacks wrong" (issue 1)
+A player in chapter 2 was stopped by this screen on going back through a gate. It is not the game's: it is a check of this port, from its
+first tests, that looks for damaged motion data.
+
+- The check notes where every big file was unpacked. The note stayed when another file was loaded over that memory. Files under 256 KB
+  leave no note of their own, so a small one could be measured by a big one that was no longer there, and be called damaged.
+- A small test program with the old and the new check shows it: the old one stops with this message on good data, the new one goes on.
+  Both still repair data that is truly damaged.
+- Now a load takes away the notes of the memory it goes to. Data that is whole by its own lengths is never called damaged. An empty list
+  of motions is no damage either.
+- The player's own case has not been repeated here: the files of that place were not at hand.

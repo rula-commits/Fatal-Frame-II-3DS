@@ -30,6 +30,7 @@ void     DrawCoreFence(uint32_t mark);
  * running calls, and the time the sending thread waited for it. */
 /* All the waiting of the sending thread so far, system ticks / 64; wraps. */
 uint32_t DrawCoreWaited(void);
+uint32_t DrawCoreBusy(void); /* and all the other core's running of calls; wraps */
 void DrawCoreIdled(uint32_t ticks64);
 uint32_t DrawCoreRunning(uint32_t *left); /* what it is at, and how many words wait */
 void     DrawCoreTakeStats(uint32_t *busy, uint32_t *waited);

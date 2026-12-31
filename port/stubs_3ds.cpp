@@ -15,7 +15,7 @@ extern "C" unsigned long long svcGetSystemTick(void);
 
 /* ---- shortcuts that only the GPU renderer has: all off ------------------- */
 extern "C" { unsigned int g_vitaPrelightGeneration; }
-int g_vitaOpt2 = 1, g_vitaOpt7 = 0, g_vitaDetail = 0, g_vitaVerify = 0;
+int g_vitaOpt2 = 1, g_vitaOpt7 = 1, g_vitaDetail = 0, g_vitaVerify = 0;
 int VitaLitEnabled(void) { return 0; }
 float *VitaResidentBaked(unsigned, unsigned, unsigned, unsigned) { return nullptr; }
 /* VitaUnitCulled is in renderer_3ds.cpp. */
@@ -115,6 +115,11 @@ void VitaHarnessFrame(void)
             const unsigned drawn = __atomic_exchange_n(&g_shadow_drawn, 0u, __ATOMIC_RELAXED);
             const unsigned all = __atomic_exchange_n(&g_shadow_all, 0u, __ATOMIC_RELAXED);
             if (n) VitaLog(" shadows: %u pieces a picture, %u of their %u triangles", n / s_frames, drawn / s_frames, all / s_frames);
+        }
+        {
+            extern unsigned g_sent, g_tris;
+            VitaLog(" the chip got: %u draws, %u triangles, ways %d", __atomic_exchange_n(&g_sent, 0u, __ATOMIC_RELAXED) / s_frames,
+                    __atomic_exchange_n(&g_tris, 0u, __ATOMIC_RELAXED) / s_frames, GfxFast());
         }
         VitaLog(" chip drawing: %.1f ms/frame, commands %d%% full", chip_ms, (int)(command_peak * 100.0f));
         if (busy != 0) { /* drawing on the extra core */

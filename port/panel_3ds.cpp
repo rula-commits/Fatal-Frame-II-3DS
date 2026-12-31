@@ -218,8 +218,9 @@ int Spots(const PanelView &v, Spot *o)
         add(kControls, 10, 66, v.demo ? 97 : 146, 46);
         add(kReport, v.demo ? 111 : 164, 66, v.demo ? 97 : 146, 46);
         if (v.demo) add(kDemo, 212, 66, 98, 46);
-        add(kTitle_, 10, 120, 146, 42);
-        add(kQuit, 164, 120, 146, 42);
+        add(kSpeed, 10, 120, 97, 42);
+        add(kTitle_, 111, 120, 97, 42);
+        add(kQuit, 212, 120, 98, 42);
         break;
     case kPageControls:
         add(kBack, 236, 166, 76, 28);
@@ -363,6 +364,7 @@ void GamePage(const PanelView &v)
     Label(Where(v, kControls), "Controls", false, v.pressed == kControls);
     Label(Where(v, kReport), v.demo ? "Report" : "Report a Glitch", false, v.pressed == kReport);
     if (v.demo) Label(Where(v, kDemo), "Play Demo", false, v.pressed == kDemo);
+    Label(Where(v, kSpeed), "Speed Test", false, v.pressed == kSpeed);
     Label(Where(v, kTitle_), "Title Screen", false, v.pressed == kTitle_);
     Label(Where(v, kQuit), "Quit", false, v.pressed == kQuit);
     if (!v.note && !v.say) Text(kSmall, kW / 2, 176, "Save before you leave.", kFaint, 1);
@@ -370,7 +372,7 @@ void GamePage(const PanelView &v)
 void ControlsPage(const PanelView &v)
 {
     static const char *const kRows[9][2] = {{"Circle Pad", "Walk, even while aiming"}, {"Y, held", "Run"}, {"B", "Confirm, take the photo"}, {"A", "Raise or lower the camera"},
-        {"X", "Menu, close the map"}, {"Select, Start", "Map, pause"}, {"L R ZL ZR", "As on the PS2"}, {"Start + Select", "Quit at once"}, {"C-Stick, finger", "Aim"}};
+        {"X", "Menu, close the map"}, {"Select, Start", "Map, pause"}, {"L R ZL ZR", "As on the PS2"}, {"Start + Select", "Quit at once"}, {"C-Stick, finger", "Aim, or tilt"}};
     for (int i = 0; i < 9; i++)
     {
         Text(kBody, 14, 5 + i * 21, kRows[i][0], kRed);

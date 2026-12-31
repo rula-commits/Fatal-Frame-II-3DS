@@ -9,7 +9,7 @@ enum PanelId
     kView0, kView1, kView2, kZoom, kHeight, kTurn, kReset, kFreeze, kPad, kGoOn, kPhoto, kOver,
     kWide0, kWide1, kWide2, kSharp0, kSharp1, kSharp2, kShadow0, kShadow1, kBright1, kBright2, kBright3, kBright4,
     kAim0, kAim1, kVoice0, kVoice1,
-    kSave, kControls, kReport, kDemo, kTitle_, kQuit, kYes, kNo, kBack, kPanelIds
+    kSave, kControls, kReport, kDemo, kSpeed, kTitle_, kQuit, kYes, kNo, kBack, kPanelIds
 };
 struct PanelView
 {

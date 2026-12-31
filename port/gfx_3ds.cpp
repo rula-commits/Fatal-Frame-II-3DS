@@ -16,6 +16,7 @@
 #include <stdio.h>
 
 #include "mesh_lit_shbin.h"
+#include "mesh_quick_shbin.h"
 #include "mesh_shbin.h"
 #include "quad_shbin.h"
 #include "shadow_shbin.h"
@@ -25,6 +26,9 @@ extern "C" void C3D_WaitLastFrame(void); /* renderqueue_3ds.c */
 
 unsigned long long g_chip_since; /* when the wait for the chip began, or 0: the watchdog looks */
 unsigned g_shadow_pieces, g_shadow_drawn, g_shadow_all; /* pieces; triangles drawn, and in all of those pieces */
+unsigned g_sent, g_noted, g_tris; /* since they were last set to none */
+unsigned g_sent_all, g_tris_all;
+uint32_t g_chip_idle_all;
 int      g_shadow_whole; /* the bench: every group, to compare with */
 static unsigned s_shadow_drawn, s_shadow_all; /* pieces of a room drawn again for a shadow; the log empties it */
 unsigned g_no_mist[2]; /* 3D pieces drawn with the mist off; and with it set to none */
@@ -93,6 +97,14 @@ struct Static
     std::map<std::pair<int, int>, std::vector<Group>> groups; /* first index, count -> boxes, for the shadows */
 };
 constexpr int kGroup = 48; /* indices: 16 triangles */
+/* Speed ideas, each with its own switch (GFX_JOIN, GFX_CULL, GFX_LIGHT): what the
+ * next picture is to use, the picture the game notes, and the one being drawn. */
+int           s_fast_wanted = GFX_JOIN | GFX_LIGHT; /* GFX_CULL cost the processor more than it saved the chip (test 49) */
+int           g_fast, s_fast;
+constexpr int kRoomIdx = 64 * 1024;
+uint16_t     *s_room_idx[2]; /* the rooms' indices of a picture, one behind the other */
+int           s_room_idx_used;
+unsigned      s_sent, s_noted, s_tris; /* draws the chip is given, draws asked for, triangles */
 std::map<unsigned, Static> s_static;
 /* Memory let go of since the last frame was handed over, and before that: the
  * chip may still be drawing from either until it has finished two hand-overs. */
@@ -506,17 +518,115 @@ void LeaveShadows()
     s_shadow_mode = false;
 }
 
+DVLB_s         *s_quick_dvlb;
+shaderProgram_s s_quick_program;
+bool            s_quick;
+int             s_spots_loc[3], s_qpoint_loc, s_near_loc;
+bool Coloured(int diffuse, int specular)
+{
+    const float *a = s_lights.reg[diffuse], *b = s_lights.reg[specular];
+    return a[0] != 0.0f || a[1] != 0.0f || a[2] != 0.0f || b[0] != 0.0f || b[1] != 0.0f || b[2] != 0.0f;
+}
+
+/* ---- joining draws -------------------------------------------------------
+ * Every draw costs the chip time of its own, whatever is in it (CitroGX, chapter
+ * 10).  Shapes that follow each other with nothing changed in between, and whose
+ * vertices and indices lie one behind the other, are one draw: the number of
+ * indices in the command already written is raised, and nothing is added. */
+struct
+{
+    u32            *count; /* that number, in the command buffer */
+    u32            *buffer, end;
+    const void     *v, *second; /* normals, or a room's colours */
+    const uint16_t *next;
+    bool            cast;
+} s_join;
+
+bool Joins(bool cast, const void *v, const void *second, const uint16_t *idx, int count)
+{
+    if ((s_fast & GFX_JOIN) == 0 || s_join.count == nullptr || s_join.cast != cast || s_saving ||
+        gpuCmdBuf != s_join.buffer || gpuCmdBufOffset != s_join.end || v != s_join.v ||
+        second != s_join.second || idx != s_join.next)
+    {
+        return false;
+    }
+    *s_join.count += (u32)count;
+    s_join.next = idx + count;
+    return true;
+}
+void DrawIndexed(bool cast, const void *v, const void *second, const uint16_t *idx, int count)
+{
+    C3D_DrawElements(GPU_TRIANGLES, count, C3D_UNSIGNED_SHORT, idx);
+    s_sent++;
+    s_join = {nullptr, gpuCmdBuf, gpuCmdBufOffset, v, second, idx + count, cast};
+    for (u32 at = gpuCmdBufOffset; at > 1 && at + 64 > gpuCmdBufOffset; at--)
+    {
+        if (gpuCmdBuf[at - 1] == GPUCMD_HEADER(0, 0xF, GPUREG_NUMVERTICES) && gpuCmdBuf[at - 2] == (u32)count)
+        {
+            s_join.count = &gpuCmdBuf[at - 2];
+            break;
+        }
+    }
+}
+/* Would Begin3D() change nothing at all? */
+bool Same3D(GfxTex *t, const float *world)
+{
+    if (s_fast & (GFX_NO_TEX | GFX_NO_MIST)) return false; /* measuring */
+    const bool depth_write = s_depth_write && (s_next.alpha & 0xcf) != 0x48;
+    return s_last.valid && s_mode_3d && !s_shadow_mode && s_first == s_used && s_mode_lit == s_lit &&
+           (!s_lit || (!s_lights_dirty && !s_last_world_unset)) && s_last.tex == t &&
+           s_last.has_world == (world != nullptr) &&
+           (world == nullptr || memcmp(s_last.world, world, sizeof(s_last.world)) == 0) &&
+           memcmp(s_last.view_projection, s_view_projection, sizeof(s_view_projection)) == 0 &&
+           s_last.fog_on == s_fog_on &&
+           (!s_fog_on || (s_last.fog_colour == s_fog_colour && memcmp(s_last.fog, s_fog, sizeof(s_fog)) == 0)) &&
+           s_last.alpha == s_next.alpha && s_last.test == s_next.test && s_last.scissor == s_next.scissor &&
+           s_last.depth_test == s_depth_test && s_last.depth_write == depth_write;
+}
+
+/* Boxes round every sixteen triangles of a piece.  Made once, when first asked for. */
+const std::vector<Static::Group> &Groups(Static &s, int first_vertex, int first_index, int index_count)
+{
+    std::vector<Static::Group> &g = s.groups[{first_index, index_count}];
+    if (g.empty())
+    {
+        g.resize((index_count + kGroup - 1) / kGroup);
+        for (size_t i = 0; i < g.size(); i++)
+        {
+            float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+            const int from = (int)i * kGroup, to = std::min(from + kGroup, index_count);
+            for (int k = from; k < to; k++)
+            {
+                const GfxStaticVtx &v = s.vertices[first_vertex + s.indices[first_index + k]];
+                const float p[3] = {v.x, v.y, v.z};
+                for (int a = 0; a < 3; a++) { lo[a] = std::min(lo[a], p[a]); hi[a] = std::max(hi[a], p[a]); }
+            }
+            for (int a = 0; a < 3; a++) { g[i].mid[a] = (lo[a] + hi[a]) * 0.5f; g[i].half[a] = (hi[a] - lo[a]) * 0.5f; }
+        }
+    }
+    return g;
+}
 /* Everything a 3D draw needs but its buffers. */
 void Begin3D(GfxTex *t, const float *world)
 {
     Flush();
+    const bool mist = s_fog_on;
+    if (s_fast & GFX_NO_TEX) t = nullptr;
+    if (s_fast & GFX_NO_MIST) s_fog_on = false;
     if (s_shadow_mode)
     {
         LeaveShadows();
     }
     if (!s_mode_3d || s_mode_lit != s_lit)
     {
-        C3D_BindProgram(s_lit ? &s_lit_program : &s_mesh_program);
+        const bool quick = (s_fast & GFX_LIGHT) != 0;
+        C3D_BindProgram(!s_lit ? &s_mesh_program : quick ? &s_quick_program : &s_lit_program);
+        if (s_lit)
+        {
+            /* The other program may have had these, and keeps some of them turned. */
+            s_lights_dirty = s_lights_dirty || s_quick != quick;
+            s_quick = quick;
+        }
         C3D_AttrInfo *attr = C3D_GetAttrInfo();
         AttrInfo_Init(attr);
         AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
@@ -540,13 +650,32 @@ void Begin3D(GfxTex *t, const float *world)
             for (int i = 0; i < GFX_LIGHT_REGS; i++)
             {
                 const float *r = s_lights.reg[i];
+                if (s_quick && i >= 7 && i < 13) /* the three lamps' reds together, greens, blues */
+                {
+                    const int from = i < 10 ? 7 : 10, k = i - from;
+                    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_lights_loc + i, s_lights.reg[from][k],
+                                  s_lights.reg[from + 1][k], s_lights.reg[from + 2][k], 0.0f);
+                    continue;
+                }
                 C3D_FVUnifSet(GPU_VERTEX_SHADER, s_lights_loc + i, r[0], r[1], r[2], r[3]);
             }
             s_lights_dirty = false;
         }
         /* Every draw: binding a program can reset these. */
-        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_spot_loc, s_lights.spot != 0);
-        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_point_loc, s_lights.point != 0);
+        if (s_quick) /* one by one: a lamp with no colour adds nothing */
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_spots_loc[i], s_lights.spot != 0 && Coloured(19 + i, 22 + i));
+            }
+            C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_qpoint_loc, s_lights.point != 0);
+            C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_near_loc, s_lights.spot != 0 || s_lights.point != 0);
+        }
+        else
+        {
+            C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_spot_loc, s_lights.spot != 0);
+            C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_point_loc, s_lights.point != 0);
+        }
     }
 
     const bool all = !s_last.valid;
@@ -644,6 +773,7 @@ void Begin3D(GfxTex *t, const float *world)
     if (all || s_last.scissor != s_next.scissor)
     {
         ApplyScissor(s_next.scissor);
+        if (s_fast & GFX_NO_DOTS) C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, 8, 8);
         s_last.scissor = s_next.scissor;
     }
 
@@ -667,6 +797,7 @@ void Begin3D(GfxTex *t, const float *world)
         s_last.depth_test = test;
         s_last.depth_write = depth_write;
     }
+    s_fog_on = mist;
     s_last.valid = true;
 }
 
@@ -829,6 +960,30 @@ bool GfxInit(void)
             VitaLog("gfx: lighting registers are not where expected (%d %d)", s_lights_loc, last);
         }
     }
+    s_quick_dvlb = DVLB_ParseFile((u32 *)mesh_quick_shbin, sizeof(mesh_quick_shbin));
+    if (s_quick_dvlb == nullptr)
+    {
+        return false;
+    }
+    shaderProgramInit(&s_quick_program);
+    shaderProgramSetVsh(&s_quick_program, &s_quick_dvlb->DVLE[0]);
+    {
+        shaderInstance_s *vs = s_quick_program.vertexShader;
+        s_spots_loc[0] = shaderInstanceGetUniformLocation(vs, "spot0");
+        s_spots_loc[1] = shaderInstanceGetUniformLocation(vs, "spot1");
+        s_spots_loc[2] = shaderInstanceGetUniformLocation(vs, "spot2");
+        s_qpoint_loc = shaderInstanceGetUniformLocation(vs, "pointon");
+        s_near_loc = shaderInstanceGetUniformLocation(vs, "nearon");
+        if (shaderInstanceGetUniformLocation(vs, "mvp") != s_mvp_loc ||
+            shaderInstanceGetUniformLocation(vs, "world") != s_world_loc ||
+            shaderInstanceGetUniformLocation(vs, "amb") != s_lights_loc ||
+            shaderInstanceGetUniformLocation(vs, "ptpar") != s_lights_loc + GFX_LIGHT_REGS - 3)
+        {
+            VitaLog("gfx: the short lighting's registers are not where expected");
+        }
+    }
+    s_room_idx[0] = (uint16_t *)linearAlloc(kRoomIdx * 2);
+    s_room_idx[1] = (uint16_t *)linearAlloc(kRoomIdx * 2);
     ShadowInit();
     for (int y = 0; y < 8; y++)
     {
@@ -850,7 +1005,7 @@ bool GfxInit(void)
 namespace
 {
 /* ---- run by the drawing core (or at once, when it is off) -------------- */
-struct BeginCall { int buffer, dump, wide, sharp, save; };
+struct BeginCall { int buffer, dump, wide, sharp, save, fast; };
 void ExecBegin(void *what)
 {
     const BeginCall &c = *(const BeginCall *)what;
@@ -867,6 +1022,9 @@ void ExecBegin(void *what)
     }
     s_in_frame = true;
     s_sharp = c.sharp;
+    s_fast = c.fast;
+    s_room_idx_used = 0;
+    s_join.count = nullptr;
     s_buffer = c.buffer;
     s_used = s_first = 0;
     s_next = State();
@@ -905,7 +1063,9 @@ void WaitForChip()
     __atomic_store_n(&g_chip_since, before | 1, __ATOMIC_RELAXED);
     C3D_WaitLastFrame();
     __atomic_store_n(&g_chip_since, 0ull, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&s_chip_wait, (uint32_t)((svcGetSystemTick() - before) >> 6), __ATOMIC_RELAXED);
+    const uint32_t waited = (uint32_t)((svcGetSystemTick() - before) >> 6);
+    __atomic_add_fetch(&s_chip_wait, waited, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_chip_idle_all, waited, __ATOMIC_RELAXED);
     s_last_chip_ms = C3D_GetDrawingTime();
     s_chip_ms += s_last_chip_ms;
     s_chip_frames++;
@@ -969,6 +1129,16 @@ void ExecEnd(void *what)
     {
         svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)s_ring[s_buffer], ring_used);
     }
+    if (s_room_idx_used > 0)
+    {
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)s_room_idx[s_buffer], s_room_idx_used * 2);
+    }
+    __atomic_add_fetch(&g_sent, s_sent, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_noted, s_noted, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_tris, s_tris, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_sent_all, s_sent, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_tris_all, s_tris, __ATOMIC_RELAXED);
+    s_sent = s_noted = s_tris = 0;
     WaitForChip();
     ClearTarget();
     s_cleared = false;
@@ -1041,6 +1211,12 @@ void ExecBrighten(void *w)
     {
         return;
     }
+    if (s_fast & (GFX_NO_BRIGHT | GFX_NO_DOTS)) /* measuring: its corners are passed over */
+    {
+        Flush();
+        s_first = s_used = c.first + c.count;
+        return;
+    }
     const State keep = s_next;
     s_next = State();
     s_next.alpha = kBrightenBlend;
@@ -1093,6 +1269,7 @@ void GfxBeginFrame(void)
     s_save_asked = 0;
     c->wide = s_wide_wanted;
     c->sharp = s_sharp_wanted;
+    c->fast = g_fast = s_fast_wanted;
     s_dump_asked = 0;
     DrawCoreSend(0);
 }
@@ -1437,6 +1614,14 @@ void ExecMesh(void *w)
     {
         return;
     }
+    if (s_fast & GFX_NO_PEOPLE) return;
+    s_noted++;
+    s_tris += c.count / 3;
+    const int8_t *const normals = s_lit ? c.normals : nullptr;
+    if (Same3D(c.tex, c.has_world ? c.world : nullptr) && Joins(false, c.v, normals, c.idx, c.count))
+    {
+        return;
+    }
     Begin3D(c.tex, c.has_world ? c.world : nullptr);
     C3D_BufInfo *buf = C3D_GetBufInfo();
     BufInfo_Init(buf);
@@ -1445,7 +1630,7 @@ void ExecMesh(void *w)
     {
         BufInfo_Add(buf, c.normals, 4, 1, 0x3);
     }
-    C3D_DrawElements(GPU_TRIANGLES, c.count, C3D_UNSIGNED_SHORT, c.idx);
+    DrawIndexed(false, c.v, normals, c.idx, c.count);
     if (s_saving)
     {
         SaveDraw(1, c.tex, s_next, c.has_world ? c.world : nullptr, c.v, sizeof(GfxVtx), -1, c.idx,
@@ -1569,14 +1754,21 @@ static bool SameWords(const void *a, const void *b, uint32_t bytes)
     return true;
 }
 
-void GfxSetLights(const GfxLights *lights)
+static unsigned g_lights_stamp;
+void GfxSetLights(const GfxLights *lights) { GfxSetLightsStamped(lights, 0); }
+void GfxSetLightsStamped(const GfxLights *lights, unsigned stamp)
 {
     if (!g_rec)
     {
         return;
     }
-    const bool data = lights != nullptr &&
+    const bool known = g_lights_known && stamp != 0 && stamp == g_lights_stamp;
+    const bool data = lights != nullptr && !known &&
                       (!g_lights_known || !SameWords(&g_lights, lights, sizeof(g_lights)));
+    if (lights != nullptr)
+    {
+        g_lights_stamp = stamp;
+    }
     const uint32_t head = (uint32_t)offsetof(LightsCall, lights);
     LightsCall *c = (LightsCall *)DrawCoreAlloc(ExecLights,
                                                 data ? (uint32_t)sizeof(LightsCall) : head);
@@ -1592,6 +1784,94 @@ void GfxSetLights(const GfxLights *lights)
 }
 
 void GfxSetDepthWrite(bool write) { if (g_rec) Call(ExecDepthWrite, write); }
+
+void GfxSetFast(int parts) { s_fast_wanted = parts; }
+int  GfxFast(void) { return s_fast_wanted; }
+
+/* Places for a moving shape, behind the one before, so that the two can be one
+ * draw.  v and normals are where the chip is to start counting: the shape's own
+ * vertices begin at `base`, and its indices count from there. */
+bool GfxMeshAlloc(int vertices, int indices, bool lit, GfxVtx **v, uint16_t **idx, int8_t **normals, int *base)
+{
+    constexpr int kVerts = 4096, kIdx = 10240;
+    static struct { GfxVtx *v; int8_t *n; uint16_t *idx; int used, idx_used; uint32_t frame; } part;
+    *base = 0;
+    if ((g_fast & GFX_JOIN) != 0 && vertices <= kVerts / 4 && indices <= kIdx / 4)
+    {
+        if (part.frame != g_frame)
+        {
+            part = {nullptr, nullptr, nullptr, 0, 0, g_frame};
+        }
+        if (part.v == nullptr || part.used + vertices > kVerts)
+        {
+            part.v = (GfxVtx *)GfxFrameAlloc(kVerts * sizeof(GfxVtx));
+            part.n = (int8_t *)GfxFrameAlloc(kVerts * 4);
+            part.used = 0;
+        }
+        if (part.idx == nullptr || part.idx_used + indices > kIdx)
+        {
+            part.idx = (uint16_t *)GfxFrameAlloc(kIdx * 2);
+            part.idx_used = 0;
+        }
+        if (part.v != nullptr && part.n != nullptr && part.idx != nullptr)
+        {
+            *v = part.v;
+            *normals = lit ? part.n : nullptr;
+            *idx = part.idx + part.idx_used;
+            *base = part.used;
+            part.used += vertices;
+            part.idx_used += indices;
+            return true;
+        }
+        part.v = nullptr;
+        part.idx = nullptr;
+    }
+    *v = (GfxVtx *)GfxFrameAlloc((uint32_t)vertices * sizeof(GfxVtx));
+    *idx = (uint16_t *)GfxFrameAlloc((uint32_t)indices * 2);
+    *normals = lit ? (int8_t *)GfxFrameAlloc((uint32_t)vertices * 4) : nullptr;
+    return *v != nullptr && *idx != nullptr && (!lit || *normals != nullptr);
+}
+
+/* A room's colours, likewise: where the span follows the one before in the same
+ * room, or nearly, its colours do so too, and both count from `origin`. */
+uint8_t *GfxRoomColours(unsigned mesh, int first_vertex, int vertices, int *origin)
+{
+    constexpr int kPart = 4096; /* vertices */
+    static struct { uint8_t *at, *end, *start; unsigned mesh; int origin, last; uint32_t frame; } run;
+    *origin = -1;
+    if ((g_fast & (GFX_JOIN | GFX_CULL)) == 0 || vertices > kPart / 4)
+    {
+        return (uint8_t *)GfxFrameAlloc((uint32_t)vertices * 4);
+    }
+    if (run.frame != g_frame)
+    {
+        run = {nullptr, nullptr, nullptr, 0, 0, 0, g_frame};
+    }
+    if (run.start != nullptr && run.mesh == mesh && first_vertex >= run.last && first_vertex - run.last <= 128 &&
+        run.start + (first_vertex - run.origin + vertices) * 4 <= run.end)
+    {
+        run.last = first_vertex + vertices;
+        run.at = run.start + (run.last - run.origin) * 4;
+        *origin = run.origin;
+        return run.start + (first_vertex - run.origin) * 4;
+    }
+    if (run.at == nullptr || run.at + vertices * 4 > run.end)
+    {
+        run.at = (uint8_t *)GfxFrameAlloc(kPart * 4);
+        run.end = run.at + kPart * 4;
+        if (run.at == nullptr)
+        {
+            run.start = nullptr;
+            return (uint8_t *)GfxFrameAlloc((uint32_t)vertices * 4);
+        }
+    }
+    run.start = run.at;
+    run.mesh = mesh;
+    run.origin = *origin = first_vertex;
+    run.last = first_vertex + vertices;
+    run.at += vertices * 4;
+    return run.start;
+}
 
 void *GfxFrameAlloc(uint32_t bytes)
 {
@@ -1715,7 +1995,7 @@ void ExecStaticDraw(void *w)
 {
     const StaticCall &c = *(const StaticCall *)w;
     GfxNowStaticDraw(c.tex, c.has_world ? c.world : nullptr, c.id, c.first_vertex, c.vertex_count,
-                     c.first_index, c.index_count, c.colours);
+                     c.first_index, c.index_count, c.colours, -1);
 }
 } // namespace
 
@@ -1729,7 +2009,8 @@ void ShadowState(GPU_WRITEMASK write, GPU_TESTFUNC depth, bool blend)
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ZERO, GPU_ONE);
     else
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    if (s_fast & GFX_NO_DOTS) C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, 8, 8);
+    else C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     s_shadow_mode = true;
 }
 void MapAttributes()
@@ -1801,11 +2082,25 @@ void ExecCast(void *w)
     {
         return;
     }
+    /* The light's camera stays for all of a caster's parts. */
+    static bool  had;
+    static float was[16];
+    if (s_casters > 0 && had == (c.has_world != 0) && (!had || memcmp(was, c.world, sizeof(was)) == 0) &&
+        Joins(true, c.v, nullptr, c.idx, c.count))
+    {
+        s_casters++;
+        return;
+    }
     float m[16];
     ToClip(m, c.has_world ? c.world : nullptr, s_view_projection);
     if (!Fits(m, 16))
     {
         return;
+    }
+    had = c.has_world != 0;
+    if (had)
+    {
+        memcpy(was, c.world, sizeof(was));
     }
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 0, m[0], m[4], m[8], m[12]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 1, m[1], m[5], m[9], m[13]);
@@ -1813,7 +2108,7 @@ void ExecCast(void *w)
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 2, -0.5f * m[3], -0.5f * m[7], -0.5f * m[11], -0.5f * m[15]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 3, m[3], m[7], m[11], m[15]);
     MapVertices(c.v);
-    C3D_DrawElements(GPU_TRIANGLES, c.count, C3D_UNSIGNED_SHORT, c.idx);
+    DrawIndexed(true, c.v, nullptr, c.idx, c.count);
     s_casters++;
 }
 void ExecCastEnd(void *)
@@ -1840,28 +2135,6 @@ void ExecShadowLight(void *w)
     s_sh_dark = c.dark;
 }
 struct ShadowCall { unsigned id; int first_vertex, vertex_count, first_index, index_count, has_world; float world[16]; };
-/* Boxes round every sixteen triangles of a piece.  Made once, when a shadow first comes near it. */
-const std::vector<Static::Group> &Groups(Static &s, const ShadowCall &c)
-{
-    std::vector<Static::Group> &g = s.groups[{c.first_index, c.index_count}];
-    if (g.empty())
-    {
-        g.resize((c.index_count + kGroup - 1) / kGroup);
-        for (size_t i = 0; i < g.size(); i++)
-        {
-            float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
-            const int from = (int)i * kGroup, to = std::min(from + kGroup, c.index_count);
-            for (int k = from; k < to; k++)
-            {
-                const GfxStaticVtx &v = s.vertices[c.first_vertex + s.indices[c.first_index + k]];
-                const float p[3] = {v.x, v.y, v.z};
-                for (int a = 0; a < 3; a++) { lo[a] = std::min(lo[a], p[a]); hi[a] = std::max(hi[a], p[a]); }
-            }
-            for (int a = 0; a < 3; a++) { g[i].mid[a] = (lo[a] + hi[a]) * 0.5f; g[i].half[a] = (hi[a] - lo[a]) * 0.5f; }
-        }
-    }
-    return g;
-}
 /* Can the shadow fall into this box?  x and y: the map's rows, seen from -1 to 1; edge: below 0 on the lamp's side. */
 bool Falls(const Static::Group &g, const float *x, const float *y, const float *edge)
 {
@@ -1889,7 +2162,8 @@ void ExecShadow(void *w)
         return;
     }
     const auto off = s->rebased.find(c.first_index);
-    if ((off == s->rebased.end() ? 0 : off->second) != c.first_vertex)
+    const int  base = off == s->rebased.end() ? 0 : off->second; /* what its indices count from */
+    if (base != 0 && base != c.first_vertex)
     {
         return;
     }
@@ -1951,11 +2225,11 @@ void ExecShadow(void *w)
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_sun, sun[0] * size, sun[1] * size, sun[2] * size, s_sh_dark);
     C3D_BufInfo *buf = C3D_GetBufInfo();
     BufInfo_Init(buf);
-    BufInfo_Add(buf, s->vertices + c.first_vertex, sizeof(GfxStaticVtx), 1, 0x0);
-    BufInfo_Add(buf, s->normals + c.first_vertex * 4, 4, 1, 0x1);
+    BufInfo_Add(buf, s->vertices + base, sizeof(GfxStaticVtx), 1, 0x0);
+    BufInfo_Add(buf, s->normals + base * 4, 4, 1, 0x1);
     s_shadow_all += c.index_count / 3;
     const float mx[4] = {m[0], m[4], m[8], m[12]}, my[4] = {m[1], m[5], m[9], m[13]};
-    const std::vector<Static::Group> &groups = Groups(*s, c);
+    const std::vector<Static::Group> &groups = Groups(*s, base, c.first_index, c.index_count);
     const int count = (int)groups.size();
     for (int i = 0; i < count;)
     {
@@ -2042,8 +2316,56 @@ void GfxStaticRelease(unsigned id)
     DrawCoreSend(0);
 }
 
-void GfxNowStaticDraw(GfxTex *t, const float *world, unsigned id, int first_vertex,
-                      int vertex_count, int first_index, int index_count, const uint8_t *colours)
+/* The indices of a room's span, counted from `origin`, without the groups that
+ * are off the picture.  How many, or -1: no place left. */
+static int RoomIndices(Static &s, const float *world, int origin, int first_index, int index_count, uint16_t *out)
+{
+    const auto off = s.rebased.find(first_index);
+    const int  base = off == s.rebased.end() ? 0 : off->second;
+    const uint16_t *in = s.indices + first_index;
+    if ((s_fast & GFX_CULL) == 0)
+    {
+        for (int i = 0; i < index_count; i++)
+        {
+            out[i] = (uint16_t)(in[i] + base - origin);
+        }
+        return index_count;
+    }
+    float m[16], side[5][4], wide[5][3];
+    ToClip(m, world, s_view_projection);
+    for (int i = 0; i < 4; i++) /* what is inside is above 0 in all five */
+    {
+        const float x = m[i * 4], y = m[i * 4 + 1], w = m[i * 4 + 3];
+        const float v[5] = {w - x, w + x, w - y, w + y, w};
+        for (int k = 0; k < 5; k++)
+        {
+            side[k][i] = v[k];
+            if (i < 3) wide[k][i] = fabsf(v[k]);
+        }
+    }
+    int n = 0, at = 0;
+    for (const Static::Group &g : Groups(s, base, first_index, index_count))
+    {
+        bool out_of_sight = false;
+        for (int k = 0; k < 5 && !out_of_sight; k++)
+        {
+            const float *a = side[k], *b = wide[k];
+            const float far = a[0] * g.mid[0] + a[1] * g.mid[1] + a[2] * g.mid[2] + a[3];
+            const float half = b[0] * g.half[0] + b[1] * g.half[1] + b[2] * g.half[2];
+            out_of_sight = far + half * 1.001f + 0.01f < 0.0f;
+        }
+        const int to = std::min(at + kGroup, index_count);
+        for (; !out_of_sight && at < to; at++)
+        {
+            out[n++] = (uint16_t)(in[at] + base - origin);
+        }
+        at = to;
+    }
+    return n;
+}
+
+void GfxNowStaticDraw(GfxTex *t, const float *world, unsigned id, int first_vertex, int vertex_count,
+                      int first_index, int index_count, const uint8_t *colours, int origin)
 {
     if (!s_in_frame || !s_camera || colours == nullptr)
     {
@@ -2059,7 +2381,40 @@ void GfxNowStaticDraw(GfxTex *t, const float *world, unsigned id, int first_vert
     {
         return;
     }
+    if (s_fast & GFX_NO_ROOMS) return;
     Static &s = *found_mesh;
+    s_noted++;
+    uint16_t *const own = s_room_idx[s_buffer];
+    if (origin >= 0 && origin <= first_vertex && (s_fast & (GFX_JOIN | GFX_CULL)) != 0 && !s_saving &&
+        own != nullptr && s_room_idx_used + index_count <= kRoomIdx)
+    {
+        uint16_t *const idx = own + s_room_idx_used;
+        const int n = RoomIndices(s, world, origin, first_index, index_count, idx);
+        if (n <= 0)
+        {
+            return; /* none of it is in the picture */
+        }
+        s_room_idx_used += n;
+        s_tris += n / 3;
+        const GfxStaticVtx *const v = s.vertices + origin;
+        const uint8_t *const c = colours - (first_vertex - origin) * 4;
+        if (Same3D(t, world) && Joins(false, v, c, idx, n))
+        {
+            return;
+        }
+        Begin3D(t, world);
+        C3D_BufInfo *buf = C3D_GetBufInfo();
+        BufInfo_Init(buf);
+        BufInfo_Add(buf, v, sizeof(GfxStaticVtx), 2, 0x10);
+        BufInfo_Add(buf, c, 4, 1, 0x2);
+        if (s_lit)
+        {
+            BufInfo_Add(buf, s.normals + origin * 4, 4, 1, 0x3);
+        }
+        DrawIndexed(false, v, c, idx, n);
+        return;
+    }
+    s_tris += index_count / 3;
     /* The indices count from the mesh's first vertex; the chip is given the
      * span's own start, so take that off them, once. */
     int &off = s.rebased[first_index];
@@ -2082,7 +2437,9 @@ void GfxNowStaticDraw(GfxTex *t, const float *world, unsigned id, int first_vert
     {
         BufInfo_Add(buf, s.normals + first_vertex * 4, 4, 1, 0x3);
     }
+    s_join.count = nullptr;
     C3D_DrawElements(GPU_TRIANGLES, index_count, C3D_UNSIGNED_SHORT, s.indices + first_index);
+    s_sent++;
     if (s_saving)
     {
         SaveDraw(2, t, s_next, world, s.vertices + first_vertex, sizeof(GfxStaticVtx), vertex_count,

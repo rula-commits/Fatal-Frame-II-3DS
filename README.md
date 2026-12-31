@@ -5,7 +5,7 @@ It is a fan project, made for use with your own disc. **No game data is included
 
 **Status: early test version.** The game has been played on a real console from the start into chapter 2, with a
 ghost fight. Nobody has finished it on a console yet. Expect glitches and crashes, and save often.
-The newest build, test 47, has run in an emulator but not on a console yet.
+The newest build, test 51, has run in an emulator but not on a console yet. Test 50, which differs only by one fix, has run on a console.
 
 ## What works
 - The game on the top screen, and a drawn menu with the floor map on the bottom screen
@@ -46,7 +46,7 @@ then choose Voices under Options on the bottom screen. This needs another 2.5 GB
 | Touch: Camera | The original angles, behind Mio, or through her eyes; all three with zoom (also on the 3D slider), height, and dragging to look around |
 | Camera, Freeze | Photo view: the game stops and the camera moves freely. Circle pad moves, C-stick or a drag looks, L and R go down and up, A saves the picture to `fatalframe2/photos`, B goes on. Works with the Camera Obscura raised |
 | Touch: Options | Picture width, textures, shadows, brightness, tilting to aim, voices |
-| Touch: Game | Save, controls, report a glitch, title screen, quit |
+| Touch: Game | Save, controls, report a glitch, speed test, title screen, quit |
 | L, R, ZL, ZR | As on the PS2 |
 | START + SELECT | Quit |
 

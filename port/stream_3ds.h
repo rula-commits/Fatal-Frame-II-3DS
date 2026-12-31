@@ -11,6 +11,7 @@ struct PortStream
     uint16_t *idx;
     int8_t   *normals; /* NULL when unlit */
     GfxTex   *tex;     /* NULL draws flat colour */
+    int       base;    /* the first of its vertices, from v; what its indices count from */
     float     us, vs;  /* game texel coordinates -> texture coordinates */
 };
 
