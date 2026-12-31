@@ -1,5 +1,5 @@
-/* See present_3ds.h.  The chip writes each picture into one of three buffers of
- * ours.  A thread mixes it with the one before, and the refresh interrupt shows
+/* See present_3ds.h.  The chip writes each picture into one of four buffers of
+ * ours: one on the screen, one before that, one that waits, one being written.  A thread mixes it with the one before, and the refresh interrupt shows
  * the mix, then half a beat later the picture itself.  AGPL-3.0, like MioPan. */
 #include <3ds.h>
 #include <stdint.h>
@@ -13,17 +13,20 @@
 #define MAX_BYTES (800 * ROW_BYTES)
 #define BYTES(wide) ((wide) ? MAX_BYTES : MAX_BYTES / 2)
 
-static u8 *s_pic[3];            /* whole pictures, written by the chip */
+#define PICS 4
+static u8 *s_pic[PICS];          /* whole pictures, written by the chip */
 static u8 *s_mix[2];            /* mixes, written here: the gfx library's two */
 static u8 *s_shown, *s_before;  /* on the screen now, and before that */
 static u8 *s_last;              /* the newest whole picture */
 static u8 *s_target;            /* the one the chip is writing */
 static u8 *s_ready_mix, *s_ready_pic, *s_second;
 static u32 s_vbl, s_second_at, s_next_at;
-static unsigned s_queued, s_taken;
-static u8 s_pic_wide[3];          /* what each picture buffer holds */
+static unsigned s_queued, s_taken; /* pictures by number: given to the chip; shown or given up */
+static unsigned s_ready_no;
+static unsigned s_stalls, s_stuck[7]; /* for the log */
+static struct { u8 *pic; int wide; } s_line[4]; /* given to the chip, by s_queued */
 static u8 s_mix_wide[2];
-static int s_target_wide, s_last_wide, s_ready_wide; /* s_second is s_ready_pic's */
+static int s_last_wide, s_ready_wide; /* s_second is s_ready_pic's */
 static int s_ready, s_beat = 4, s_blend = 0, s_which = 1, s_swap, s_quit;
 static LightEvent s_drawn;
 static Thread     s_thread;
@@ -58,11 +61,14 @@ static void Show(u8 *fb, int wide)
 static void Mixer(void *unused)
 {
     (void)unused;
+    unsigned done = 0;
     for (;;) {
-        LightEvent_Wait(&s_drawn);
+        while (done == __atomic_load_n(&s_given, __ATOMIC_ACQUIRE) && !__atomic_load_n(&s_quit, __ATOMIC_ACQUIRE))
+            LightEvent_Wait(&s_drawn);
         if (__atomic_load_n(&s_quit, __ATOMIC_ACQUIRE)) break;
-        u8 *pic = s_target, *mix = NULL;
-        const int wide = s_target_wide;
+        done = __atomic_load_n(&s_given, __ATOMIC_ACQUIRE); /* the newest that is finished */
+        u8 *pic = s_line[(done - 1) % 4].pic, *mix = NULL;
+        const int wide = s_line[(done - 1) % 4].wide;
         /* The chip wrote it behind the processor's back; after this it may be
          * read for this mix and the next. */
         GSPGPU_InvalidateDataCache(pic, BYTES(wide));
@@ -78,22 +84,28 @@ static void Mixer(void *unused)
             svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)mix, BYTES(wide));
             GSPGPU_FlushDataCache(mix, BYTES(wide));
         }
+        s_last = pic;
+        s_last_wide = wide;
+        __atomic_store_n(&s_kept, done, __ATOMIC_RELEASE);
+        /* The one before still waits for its refresh: this one after it. */
+        for (int looks = 0; __atomic_load_n(&s_ready, __ATOMIC_ACQUIRE) && looks < 500 &&
+                            !__atomic_load_n(&s_quit, __ATOMIC_ACQUIRE); looks++)
+            svcSleepThread(500000);
         s_ready_mix = mix;
         s_ready_pic = pic;
-        s_last = pic;
-        s_ready_wide = s_last_wide = wide;
-        __atomic_add_fetch(&s_kept, 1, __ATOMIC_RELEASE);
+        s_ready_wide = wide;
+        s_ready_no = done;
         __atomic_store_n(&s_ready, 1, __ATOMIC_RELEASE);
     }
 }
 
 void PresentInit(void)
 {
-    for (int i = 0; i < 3; i++) s_pic[i] = (u8 *)linearAlloc(MAX_BYTES);
+    for (int i = 0; i < PICS; i++) s_pic[i] = (u8 *)linearAlloc(MAX_BYTES);
     s_mix[0] = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     gfxScreenSwapBuffers(GFX_TOP, false);
     s_mix[1] = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < PICS; i++) {
         memset(s_pic[i], 0, MAX_BYTES);
         GSPGPU_FlushDataCache(s_pic[i], MAX_BYTES);
     }
@@ -116,15 +128,22 @@ void PresentInit(void)
 int PresentCore(void) { return s_core; }
 
 static unsigned s_screen_wait;
+unsigned PresentStalls(unsigned *what) { memcpy(what, s_stuck, sizeof s_stuck); return __atomic_load_n(&s_stalls, __ATOMIC_ACQUIRE); }
 unsigned PresentWaited(void) { return __atomic_load_n(&s_screen_wait, __ATOMIC_RELAXED); }
 
 void *PresentTake(int wide)
 {
-    /* One picture waits for the screen at most. */
+    /* One picture waits for the screen while the chip writes the next.  Until test 53 the
+     * chip had to wait for that too: chip, cores and screen stood in one line, and any
+     * delay cost a picture. */
+    const unsigned most = __atomic_load_n(&s_blend, __ATOMIC_RELAXED) ? 0 : 1;
     const u64 from = svcGetSystemTick(), until = from + SYSCLOCK_ARM11 / 4;
-    while (s_queued != __atomic_load_n(&s_taken, __ATOMIC_ACQUIRE)) {
+    while ((s32)(s_queued - __atomic_load_n(&s_taken, __ATOMIC_ACQUIRE)) > (s32)most) {
         if (svcGetSystemTick() > until) {
-            s_taken = s_queued; /* no refreshes came: the console slept */
+            s_stuck[0] = s_queued; s_stuck[1] = s_taken; s_stuck[2] = s_given; s_stuck[3] = s_kept;
+            s_stuck[4] = s_vbl; s_stuck[5] = (unsigned)s_ready | (unsigned)s_beat << 8; s_stuck[6] = s_next_at;
+            __atomic_add_fetch(&s_stalls, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&s_taken, s_queued, __ATOMIC_RELEASE); /* no refreshes came: the console slept */
             break;
         }
         svcSleepThread(500000);
@@ -134,22 +153,25 @@ void *PresentTake(int wide)
     if (DrawCoreOn()) DrawCoreIdled(waited);
     u8 *const shown = __atomic_load_n(&s_shown, __ATOMIC_ACQUIRE);
     u8 *const before = s_before, *const second = s_second;
+    u8 *const newest = s_target;
     s_target = s_pic[0];
-    for (int i = 0; i < 3; i++) {
-        if (s_pic[i] != shown && s_pic[i] != before && s_pic[i] != second && s_pic[i] != s_last) {
+    for (int i = 0; i < PICS; i++) {
+        if (s_pic[i] != shown && s_pic[i] != before && s_pic[i] != second && s_pic[i] != newest) {
             s_target = s_pic[i];
             break;
         }
     }
-    s_target_wide = wide;
-    s_queued++;
+    s_line[s_queued % 4].pic = s_target;
+    s_line[s_queued % 4].wide = wide;
+    __atomic_store_n(&s_queued, s_queued + 1, __ATOMIC_RELEASE);
     return s_target;
 }
 
 void PresentDrawn(void)
 {
     if (s_thread == NULL) return;
-    __atomic_add_fetch(&s_given, 1, __ATOMIC_RELEASE);
+    /* All that was given to it, by number: a call that got lost would leave a count behind. */
+    __atomic_store_n(&s_given, __atomic_load_n(&s_queued, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     LightEvent_Signal(&s_drawn);
 }
 
@@ -185,7 +207,9 @@ void PresentVBlank(void)
         }
         s_next_at = s_vbl + beat;
         s_ready = 0;
-        __atomic_store_n(&s_taken, s_taken + 1, __ATOMIC_RELEASE);
+        /* By its number, not one more: after a stall some may have been given up already. */
+        if ((s32)(s_ready_no - __atomic_load_n(&s_taken, __ATOMIC_RELAXED)) > 0)
+            __atomic_store_n(&s_taken, s_ready_no, __ATOMIC_RELEASE);
     }
 }
 

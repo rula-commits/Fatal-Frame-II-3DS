@@ -358,3 +358,46 @@ chip left out; "before" is the same build with the new work switched off.)
 - Checked on a full tour: 375,000 shapes packed again and compared, none different; 330,000 lists of points unchanged between sending and
   shaping.
 - What the graphics chip does with this can only be seen on a console: at 800 columns the hall needs 39 ms of it, so 30 pictures are for 400.
+
+## Test 53: Auto tries 400 columns
+Test 52 on a console, in the slow hall, on Auto: 30 pictures without shadows, 15 with them. The chip took 57 ms there, at 800 columns.
+
+- Auto worked out what 400 columns would cost as 62 of a hundred of what 800 does. From 57 ms that is too much for 30 pictures, so it
+  stayed. But 400 had taken 22 to 24 ms there in the log of test 50: the two do not go together like that.
+- Now it tries: when the processors could keep up, it goes to 400 for about 30 pictures and measures. A quicker rhythm: it stays. None: it
+  goes back, and waits three times as long before the next try. The way back to 800 uses the difference it found.
+- Tested in an emulator with made-up times for the chip: 57 and 22 ms, 57 and 50 ms.
+- `cia/make_cia.py`: a banner picture of your own (FF2_BANNER) may be upright; its panel then stands on end.
+
+## Test 54: one picture left out, not half of them
+Test 53 on a console, in the slow hall with shadows: Auto went to 400 columns and the chip took 26 ms, but it was 15 pictures still, and
+15 to 18 with 400 chosen by hand. 30 without shadows.
+
+An emulator with its processor at 80% and a chip made to take 25 ms does the same: 16 pictures, and six changes of rhythm in ten seconds.
+So this could be tried without a console:
+
+- **The rhythm went from 30 straight to 15** when a picture took the game core 33.5 ms, of 33.4 there are. Now it stays at a picture every
+  step up to a quarter over that, and leaves one out whenever the game is half a step late. The game keeps its speed.
+- **The chip waited for the screen**: it began a picture only when the one before had been shown. One finished picture may wait now while
+  the next is written (four buffers, not three). The slowest picture went from 68 ms to 42.
+
+| processor | test 53 | test 54 |
+| --- | --- | --- |
+| 80% | 16 | 28 |
+| 75% | 15 | 26 |
+
+## Test 55: Auto expects the worst of 800
+Test 54 on a console, in the slow hall with shadows: 28.1 pictures on Auto, 27.4 at 400 (test 53: 15 to 18). Without shadows, on Auto, it
+fell to 15.
+
+- **Without shadows** Auto went from 400 to 800 to use the time won, found 800 too much there, and took seconds at 15 to go back. 800 has
+  taken from 1.65 to 2.8 times what 400 did. Now the worst of that is expected until it is known for the place, and a try that fails ends
+  after some eight pictures.
+- **A try that had failed in one place made the next one wait**, once for more than twelve seconds at 15. What was found is forgotten now
+  when a setting changes or the chip's time says that it is another scene.
+- **The line to the screen counts by number**, not by adding one: a picture given up after a stall no longer upsets it. No fault was seen
+  from this; it was found while looking for another. The log says when a picture waited a quarter second.
+- Tested in the slowed emulator with made-up chip times (57 and 25 ms with shadows, 34 and 13 without): 28 with, 29.9 without, 2 seconds
+  or less after switching. Also with the screen standing still for 0.4 s now and then, and with lost signals from the chip.
+- Found on the way: the title's Load Game page takes the game core some 260 ms a step in the emulator. It sends all its pictures again
+  several times a step and reads the save folder each time. It was so before too (test 52). Not changed yet.

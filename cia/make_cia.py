@@ -186,18 +186,42 @@ def banner_from_icon(path):
     return img
 
 
+def upright(header, shape):
+    """The panel, 26 by 13 as it comes, stood on end for a picture lying on its side."""
+    h = bytearray(header)
+    assert struct.unpack_from("<20f", h, 0x1508) == (-13, -7.5, 0, 0, 0, 13, -7.5, 0, 1, 0, -13, 5.5, 0, 0, 1, 13, 5.5, 0, 1, 1)
+    assert struct.unpack_from("<2f", h, 0xDC8) == (26, 13)
+    tall = 19.5
+    x, low, high = tall * shape / 2, -1 - tall / 2, -1 + tall / 2
+    struct.pack_into("<20f", h, 0x1508, -x, low, 0, 0, 1, x, low, 0, 0, 0, -x, high, 0, 1, 1, x, high, 0, 1, 0)
+    struct.pack_into("<2f", h, 0xDC8, 2 * x, tall)  # the box it is in
+    return bytes(h)
+
+
+def in_16_steps(img):
+    """The banner has 16 steps of each colour: spread what is lost, so that dark parts show no bands."""
+    grey = Image.new("P", (1, 1))
+    grey.putpalette([i // 3 * 17 for i in range(48)] + [255] * 720)
+    return Image.merge("RGB", [c.convert("RGB").quantize(palette=grey, dither=Image.FLOYDSTEINBERG).convert("L") for c in img.split()])
+
+
 def banner(out):
     img = lettering((256, 128), [("FATAL FRAME II", 24, 52, (232, 224, 214)),
                                  ("3DS port test", 16, 88, (190, 40, 48))])
-    if os.environ.get("FF2_BANNER"):  # a 256x128 picture of your own, for your own console
-        img = Image.open(os.environ["FF2_BANNER"]).convert("RGB").resize((256, 128), Image.LANCZOS)
+    header = open(os.path.join(HERE, "banner_cgfx_header.bin"), "rb").read()
+    if os.environ.get("FF2_BANNER"):  # a picture of your own, for your own console: 2 to 1, or upright
+        img = Image.open(os.environ["FF2_BANNER"]).convert("RGB")
+        if img.height > img.width:
+            header = upright(header, img.width / img.height)
+            img = img.resize((128, 256), Image.LANCZOS).transpose(Image.ROTATE_270)  # its top to the right
+        img = in_16_steps(img.resize((256, 128), Image.LANCZOS))
     elif os.environ.get("FF2_ICON"):
         img = banner_from_icon(os.environ["FF2_ICON"])
     def rgba4444(c):
         r, g, b = c
         return ((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | 0xF
     tiles = b"".join(struct.pack("<H", rgba4444(c)) for c in morton_pixels(img))
-    cgfx = open(os.path.join(HERE, "banner_cgfx_header.bin"), "rb").read() + tiles
+    cgfx = header + tiles
     assert len(cgfx) == 0x11580 and struct.unpack_from("<I", cgfx, 0x0C)[0] == len(cgfx)
     packed = lz11(cgfx)
     assert unlz11(packed) == cgfx

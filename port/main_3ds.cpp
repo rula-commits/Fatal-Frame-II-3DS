@@ -908,6 +908,10 @@ void PortMeterTick(bool drawn)
 extern "C" { int port_skip_draw; unsigned int port_step; }
 extern int PortPhotoTaking(void); /* ingame.c */
 static int s_every = 1, s_position, s_beat_changes;
+/* At a picture every step, work a little over the step's time need not halve the rate: when
+ * the game is late by half a step, one picture is left out, and it has caught up. */
+static constexpr float kStretch = 1.25f; /* some 23 pictures of 30 are left then */
+static bool s_late;
 int PortBeatChanges(void) { const int n = s_beat_changes; s_beat_changes = 0; return n; }
 
 void PortFrameBegins(void)
@@ -918,47 +922,105 @@ void PortFrameBegins(void)
     static int photo_steps;
     photo_steps = PortPhotoTaking() ? photo_steps + 1 : 0;
     if (photo_steps > 0 && photo_steps < 6) s_position = 0;
+    static bool left_out;
+    if (s_every == 1 && s_position == 0 && s_late && !left_out && photo_steps == 0 &&
+        (!s_trial.on || kTrials[s_trial.at].free)) s_position = 1;
+    left_out = s_every == 1 && s_position != 0;
     port_skip_draw = s_position != 0;
     s_position++;
 }
 
-/* AUTO width.  The 800-wide picture is twice the dots for the graphics chip.  Go
- * to 400 only where that buys a quicker rhythm, and back when it no longer does. */
+/* AUTO width.  The 800-wide picture is twice the dots for the graphics chip.  Go to 400
+ * where that buys a quicker rhythm, and to 800 where the chip has the time.  What the other
+ * width costs is tried, not worked out: 800 took from 1.65 to 2.8 times what 400 did (tests
+ * 50 to 54 on a console).  Until it is known here, the worst is expected: a try of 800 that
+ * fails is seconds at half the rate (test 54, shadows off). */
+static int  s_patience = 6;
+static int  WidthKey(void) { return s_shadows | s_sharp << 1 | s_wide << 4; }
 static void ChooseWidth(float step, float drawn, float thought, float chip)
 {
-    static int for_narrow, for_wide, since = 1000, wait = 45;
+    constexpr float kWorst = 2.8f;
+    static int   seen, for_narrow, for_wide, before, wait = 45, retry = 10, key = -1;
+    static int   since = 1000;     /* pictures since the last change */
+    static bool  trying;           /* 400, to see what it does */
+    static float mean, wide_chip, failed_at, ratio = kWorst, known_at; /* ratio: as found at 400 taking known_at */
     since++;
-    if (s_wide != 2 || since < 12 || s_trial.on)
+    if (key != WidthKey())         /* another picture altogether: what was found holds no more */
     {
+        key = WidthKey();
+        trying = false;
+        for_narrow = for_wide = seen = 0;
+        wait = 45;
+        retry = 10;
+        ratio = kWorst;
+    }
+    if (s_wide != 2 || s_trial.on) return;
+    if (since < 6)
+    {
+        seen = 0;
         return; /* the last change is still on its way through */
     }
+    mean = seen++ == 0 ? chip : mean + (chip - mean) * 0.3f;
+    if (seen < 5) return;
     const auto beats = [&](float ms, float work) {
         int n = 1;
-        while (n < 3 && (work + (n - 1) * thought > n * step * 0.97f || ms + 2.0f > n * step)) n++;
+        while (n < 3 && (work + (n - 1) * thought > n * step * (n == 1 ? kStretch - 0.05f : 0.97f) || ms + 2.0f > n * step)) n++;
         return n;
     };
-    /* The other width changes the processor's time too, by some 6% (tests 49 and 50 on a console). */
-    const int now = beats(chip, drawn), other = beats(s_narrow ? chip * 1.7f : chip * 0.62f, s_narrow ? drawn * 1.06f : drawn * 0.94f);
+    const auto other_scene = [](float ms, float then) { return ms > then * 1.25f || ms < then * 0.8f; };
+    const int now = beats(mean, drawn);
     if (!s_narrow)
     {
-        for_narrow = other < now ? for_narrow + 1 : 0;
-        if (for_narrow < 8) return;
-        /* Wide did not last: look longer before the next try. */
-        wait = since < 150 ? (wait < 600 ? wait * 2 : 1200) : 45;
+        if (retry > 10 && other_scene(mean, failed_at)) retry = 10;
+        /* Worth a try when the processors could keep up, and the chip with a third of its time. */
+        const bool may = now > 1 && beats(mean * 0.35f, drawn * 0.94f) < now;
+        for_narrow = may ? for_narrow + 1 : 0;
+        if (since < 60) /* it has just come from 400, which did better */
+        {
+            if (for_narrow < 3) return;
+            ratio = known_at > 1.0f ? mean / known_at : kWorst;
+            ratio = ratio < 1.5f ? 1.5f : ratio;
+            wait = wait < 600 ? wait * 2 : 1200;
+        }
+        else
+        {
+            if (for_narrow < retry) return;
+            before = now;
+            wide_chip = mean;
+            trying = true;
+            wait = 45;
+        }
+    }
+    else if (trying)
+    {
+        if (seen < 12) return;
+        trying = false;
+        known_at = mean;
+        ratio = mean > 1.0f ? wide_chip / mean : kWorst;
+        ratio = ratio < 1.5f ? 1.5f : ratio;
+        if (now < before)
+        {
+            VitaLog("wide picture by itself: 400 it is (chip %.1f ms, was %.1f)", (double)mean, (double)wide_chip);
+            retry = 10;
+            return;
+        }
+        failed_at = wide_chip;
+        retry = retry < 160 ? retry * 4 : 160; /* nothing gained: back, and not again soon */
     }
     else
     {
-        for_wide = other <= now ? for_wide + 1 : 0;
+        if (ratio < kWorst && other_scene(mean, known_at)) ratio = kWorst;
+        for_wide = beats(mean * ratio, drawn * 1.06f) <= now ? for_wide + 1 : 0;
         if (for_wide < wait) return;
+        known_at = mean;
     }
     s_narrow = !s_narrow;
-    for_narrow = for_wide = since = 0;
+    for_narrow = for_wide = since = seen = 0;
+    s_patience = 6; /* the rhythm may follow at once */
     GfxSetWide(!s_narrow);
     VitaLog("wide picture by itself: %s (chip %.1f ms, step %.1f, drawn %.1f)", s_narrow ? "off" : "on",
-            chip, thought, drawn);
+            (double)mean, (double)thought, (double)drawn);
 }
-
-/* Called after every step with the processor time it took. */
 static void ChooseBeat(float ms, int fields)
 {
     static float drawn = 30.0f, thought = 10.0f;
@@ -972,6 +1034,13 @@ static void ChooseBeat(float ms, int fields)
     waited += w; screen += p;
     ms -= (float)((w < p ? w : p) * 64.0 * 1000.0 / SYSCLOCK_ARM11);
 
+    static unsigned stalls, told;
+    unsigned what[7];
+    if (const unsigned n = PresentStalls(what); n != stalls) {
+        stalls = n;
+        if (told++ < 12) VitaLog("screen: waited too long (%u): given %u shown %u done %u kept %u, refresh %u ready %x next %u, work %.0f ms",
+                                 n, what[0], what[1], what[2], what[3], what[4], what[5], what[6], (double)ms);
+    }
     TrialStep(ms);
     if (ms > 500.0f) return; /* loading */
     if (port_skip_draw) {
@@ -986,26 +1055,28 @@ static void ChooseBeat(float ms, int fields)
 
     float chip = GfxLastChipMs();
 #ifdef WIDTH_TEST
-    chip = WideNow() ? 38.0f : 22.0f;
+    chip = WideNow() ? WIDTH_TEST : NARROW_TEST;
 #endif
+    static int key = -1;
+    if (key != WidthKey()) { key = WidthKey(); s_patience = 6; }
     ChooseWidth(step, drawn, thought, chip);
     int want = 1;
     /* Going faster asks for a little room to spare, or it would not last. */
-    while (want < 3 && (drawn + (want - 1) * thought > want * step * (want < s_every ? 0.97f : 0.99f) ||
+    while (want < 3 && (drawn + (want - 1) * thought > want * step * (want > 1 ? (want < s_every ? 0.97f : 0.99f) : want < s_every ? kStretch - 0.05f : kStretch) ||
                         chip + 2.0f > want * step)) want++;
     if (s_trial.on && !kTrials[s_trial.at].free) want = 2;
-    static int patience = 6, held;
+    static int held;
     held++;
     if (want > s_every) {
         down = 0;
         if (++up >= 3) {
             /* A quicker rhythm that did not last: wait longer before the next try. */
-            patience = held < 60 ? (patience < 24 ? patience * 2 : 48) : 6;
+            s_patience = held < 60 ? (s_patience < 24 ? s_patience * 2 : 48) : 6;
             s_every = want; up = held = 0; s_beat_changes++;
         }
     } else if (want < s_every) {
         up = 0;
-        if (++down >= patience) { s_every = want; down = held = 0; s_beat_changes++; }
+        if (++down >= s_patience) { s_every = want; down = held = 0; s_beat_changes++; }
     } else {
         up = down = 0;
     }
@@ -1052,7 +1123,7 @@ static void WatchStep(u32 buttons)
         const u64 chip = __atomic_load_n(&g_chip_since, __ATOMIC_RELAXED);
         FILE *f = fopen(DATA_DIR "stuck.txt", "w");
         if (f) {
-            fprintf(f, "test 52: no step for ten seconds (this can also be slow loading)\n");
+            fprintf(f, "test 55: no step for ten seconds (this can also be slow loading)\n");
             fprintf(f, "step %u, the game was at: %s\n", at, port_where);
             fprintf(f, "drawing core: call %08lx, %lu words waiting\n", (unsigned long)running, (unsigned long)left);
             fprintf(f, "graphics chip: %s", chip ? "being waited for, " : "not being waited for\n");
@@ -1314,7 +1385,7 @@ void MioPan_LogInit(void)
     std::set_terminate(Terminate);
     bool n3ds = false; APT_CheckNew3DS(&n3ds);
     osSetSpeedupEnable(true);
-    VitaLog("Fatal Frame II 3DS, test 52 (the fourth core shapes the bodies)");
+    VitaLog("Fatal Frame II 3DS, test 55 (Auto expects the worst of 800)");
     VitaLog("built %s %s, %s", __DATE__, __TIME__, n3ds ? "New 3DS" : "OLD 3DS");
     VitaLog("log: %s", s_log ? "sdmc:/fatalframe2/log.txt" : "FAILED TO OPEN");
     VitaLogMemory("boot");
@@ -1619,6 +1690,7 @@ int VitaPaceStep(int fields, uint64_t *waited_us)
     if (resumed) ChooseBeat((float)((now - resumed) * 1000.0 / SYSCLOCK_ARM11), fields);
     due += step;
     if (due > now + step) due = now + step;
+    s_late = now > due + step / 2;
     if (now < due) {
         svcSleepThread((s64)((due - now) * 1000000000ull / SYSCLOCK_ARM11));
         *waited_us += (svcGetSystemTick() - now) * 1000000ull / SYSCLOCK_ARM11;

@@ -10,6 +10,7 @@ void *PresentTake(int wide);        /* where the chip is to put the next picture
 void  PresentDrawn(void);           /* it is there */
 /* All the time PresentTake() has waited for the screen, system ticks / 64; wraps. */
 unsigned PresentWaited(void);
+unsigned PresentStalls(unsigned what[7]); /* how often a picture waited a quarter second for the screen, and the last one's state */
 void  PresentVBlank(void);          /* once a screen refresh */
 void  PresentSetBeat(int refreshes); /* how long each picture stays */
 void  PresentSetBlend(int on);

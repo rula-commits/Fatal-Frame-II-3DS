@@ -46,7 +46,7 @@ static void TrialStart(void)
     s_trial.at = 0;
     s_trial.on = true;
     s_trial.file = fopen(DATA_DIR "speed.txt", "w");
-    const char *head = "speed test, test 52. Times are ms a picture; the limit for 30 pictures is 33.4";
+    const char *head = "speed test, test 55. Times are ms a picture; the limit for 30 pictures is 33.4";
     VitaLog("%s", head);
     if (s_trial.file) fprintf(s_trial.file, "%s\n", head);
     TrialSet();

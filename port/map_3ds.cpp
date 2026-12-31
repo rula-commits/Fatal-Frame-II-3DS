@@ -594,7 +594,7 @@ extern "C" void PortReportBegin(void)
     g_report.clear();
     const GRA3DCAMERA *c = gra3dGetCamera();
     const float *p = plyr_wrk.cmn_wrk.mbox.pos;
-    ReportLine("Fatal Frame II 3DS, test 52: a note of one picture");
+    ReportLine("Fatal Frame II 3DS, test 55: a note of one picture");
     ReportLine("room %d, sheet %d, Mio at %.0f %.0f %.0f turned %.2f, mode %d", GetPlyrRoomLabel(), PlayerSheet(), (double)p[0],
                (double)p[1], (double)p[2], (double)plyr_wrk.cmn_wrk.mbox.rot[1], (int)plyr_wrk.cmn_wrk.mode);
     ReportLine("camera at %.0f %.0f %.0f, looks at %.0f %.0f %.0f", (double)c->matCoord[3][0], (double)c->matCoord[3][1],
