@@ -51,6 +51,13 @@ static inline void Between(void)
     }
 }
 
+static uint32_t s_running; /* the call being carried out: its address, for the watchdog */
+uint32_t DrawCoreRunning(uint32_t *left)
+{
+    *left = __atomic_load_n(&s_head, __ATOMIC_RELAXED) - __atomic_load_n(&s_tail, __ATOMIC_RELAXED);
+    return __atomic_load_n(&s_running, __ATOMIC_RELAXED);
+}
+
 static void Run(void *unused)
 {
     (void)unused;
@@ -92,7 +99,9 @@ static void Run(void *unused)
         const uint32_t words = r->words;
         if (r->fn != NULL)
         {
+            __atomic_store_n(&s_running, (uint32_t)r->fn, __ATOMIC_RELAXED);
             r->fn(r + 1);
+            __atomic_store_n(&s_running, 0u, __ATOMIC_RELAXED);
         }
         tail += words;
         __atomic_store_n(&s_tail, tail, __ATOMIC_RELEASE);

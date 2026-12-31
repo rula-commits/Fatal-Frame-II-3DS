@@ -30,6 +30,9 @@
 #include "system/eeiop/cddat.h"
 #include "system/os/system.h"
 
+#include "panel_3ds.h"
+#include <stdarg.h>
+#include <stdio.h>
 #include <math.h>
 #include <string.h>
 #include <algorithm>
@@ -48,7 +51,7 @@ void VitaLog(const char *fmt, ...);
 
 namespace
 {
-constexpr int   kW = 320, kH = 224;          /* the last two text rows stay text */
+constexpr int   kW = 320, kH = kPanelMapHeight; /* the menu's tabs are below */
 constexpr int   kMargin = 40;                /* paper round the sheet */
 constexpr float kArrow = 0.6f, kArrowPivotX = 24.0f, kArrowPivotY = 44.0f;
 constexpr int   kTexPlayer = 0x19, kTexSave = 0x1c, kTexSealMark = 0x2c;
@@ -566,4 +569,83 @@ extern "C" const char *PortSaveHere(void)
     if (mem_utilQueryTotalFreeSize() <= 0x2b13ff) return "No memory just now: try again.";
     SavePointStartReq();
     return nullptr;
+}
+
+/* ---- a note of a glitch -------------------------------------------------------
+ * Everything the game had to draw for one picture, as words: which pieces of rooms,
+ * doors and furniture went out, which were left out, and how bright they are.  No
+ * game data, so it can be sent to anyone.  A black square is then either a thing
+ * with nothing drawn, a thing with no light (bright 0), or a thing not on the list. */
+extern int port_report; /* renderer_3ds.cpp */
+extern "C" { extern int port_pieces, port_skipped, port_bright; }
+#include "graphics/graph3d/gra3d.h"
+#include "ingame/map/MapDoor.h"
+#include "ingame/map/MapPut.h"
+static std::string g_report;
+static void ReportLine(const char *f, ...)
+{
+    char text[200];
+    va_list a; va_start(a, f); vsnprintf(text, sizeof text, f, a); va_end(a);
+    g_report += text;
+    g_report += "\n";
+}
+extern "C" void PortReportBegin(void)
+{
+    g_report.clear();
+    const GRA3DCAMERA *c = gra3dGetCamera();
+    const float *p = plyr_wrk.cmn_wrk.mbox.pos;
+    ReportLine("Fatal Frame II 3DS, test 47: a note of one picture");
+    ReportLine("room %d, sheet %d, Mio at %.0f %.0f %.0f turned %.2f, mode %d", GetPlyrRoomLabel(), PlayerSheet(), (double)p[0],
+               (double)p[1], (double)p[2], (double)plyr_wrk.cmn_wrk.mbox.rot[1], (int)plyr_wrk.cmn_wrk.mode);
+    ReportLine("camera at %.0f %.0f %.0f, looks at %.0f %.0f %.0f", (double)c->matCoord[3][0], (double)c->matCoord[3][1],
+               (double)c->matCoord[3][2], (double)c->vTarget[0], (double)c->vTarget[1], (double)c->vTarget[2]);
+    ReportLine("on the screen: 0 0 is the top left, 1 1 the bottom right; bright: 0 black, 255 lit as it goes");
+    port_pieces = port_skipped = port_bright = 0;
+}
+/* MapDraw.c and MapPut.c, after each thing is drawn or passed over. */
+extern "C" void PortReportThing(const char *kind, int number, const float *at, int flags, const char *why)
+{
+    const float (*m)[4] = (const float (*)[4])gra3dGetCamera()->matWorldScreen;
+    float s[4];
+    for (int i = 0; i < 4; i++) s[i] = at[0] * m[0][i] + at[1] * m[1][i] + at[2] * m[2][i] + m[3][i];
+    const float *p = plyr_wrk.cmn_wrk.mbox.pos;
+    const float  dx = at[0] - p[0], dz = at[2] - p[2];
+    char where[40] = "behind the camera";
+    if (port_report == 3)
+    {
+        const float x = s[3] > 0.0f ? (s[0] / s[3] - 1728.0f) / 640.0f : -9.0f, y = s[3] > 0.0f ? (s[1] / s[3] - 1824.0f) / 448.0f : -9.0f;
+        const bool nothing = port_pieces == 0 && port_skipped == 0, dark = port_pieces > 0 && port_bright < 6;
+        static int seen[12], n;
+        const int room = GetPlyrRoomLabel(), key = room * 1000 + number * 2 + dark + 1;
+        if (strncmp(kind, "door", 4) == 0 && (nothing || dark) && x > 0.05f && x < 0.95f && y > -0.5f && y < 1.5f &&
+            dx * dx + dz * dz < 1500.0f * 1500.0f && n < 12 && std::find(seen, seen + n, key) == seen + n)
+        {
+            seen[n++] = key;
+            VitaLog("LOOK: %s %d in room %d: %d pieces, bright %d, %.0f from her, on screen %.2f %.2f, flags %x%s%s", kind, number, room,
+                    port_pieces, port_bright, (double)sqrtf(dx * dx + dz * dz), (double)x, (double)y, (unsigned)flags, why ? ", " : "", why ? why : "");
+        }
+        port_pieces = port_skipped = port_bright = 0;
+        return;
+    }
+    if (s[3] > 0.0f) snprintf(where, sizeof where, "%.2f %.2f", (double)((s[0] / s[3] - 1728.0f) / 640.0f), (double)((s[1] / s[3] - 1824.0f) / 448.0f));
+    ReportLine("%s %d: %d drawn, %d off screen, bright %d, %.0f from her, on screen %s, flags %x%s%s", kind, number, port_pieces,
+               port_skipped, port_bright, (double)sqrtf(dx * dx + dz * dz), where, (unsigned)flags, why ? ", " : "", why ? why : "");
+    port_pieces = port_skipped = port_bright = 0;
+}
+extern "C" int PortReportEnd(void)
+{
+    ReportLine("the rest (people, effects): %d drawn, %d off screen", port_pieces, port_skipped);
+    for (int n = 1; n < 999; n++)
+    {
+        char path[64];
+        snprintf(path, sizeof path, "sdmc:/fatalframe2/report_%03d.txt", n);
+        if (FILE *f = fopen(path, "r")) { fclose(f); continue; }
+        FILE *f = fopen(path, "w");
+        if (f == nullptr) return -999;
+        const bool ok = fwrite(g_report.data(), 1, g_report.size(), f) == g_report.size();
+        const bool shut = fclose(f) == 0;
+        VitaLog("report %d: %u bytes", n, (unsigned)g_report.size());
+        return ok && shut ? -n : -999;
+    }
+    return -999;
 }

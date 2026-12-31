@@ -1,0 +1,59 @@
+; A character's shadow on the room: the room's own triangles again, reading the
+; outline map (gfx_3ds.cpp, "shadows").  All in the piece's own space.  The
+; position is worked out exactly as in mesh.v.pica: the depth has to be equal.
+.fvec mvp[4]
+.fvec fog[1]
+.fvec map[2]          ; position -> place in the outline map
+.fvec edge[1]         ; position -> 0 on the lamp's side of her, 1 behind her
+.fvec sun[1]          ; to the light; w = how dark
+.constf k(0.0, 1.0, 0.5, 4.0)
+.constf m(0.0000635, 0.00000001, 0.0, 0.0)
+
+.out outpos position
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outclr color
+
+.alias inpos v0
+.alias innrm v1
+
+.proc main
+	mov r0.xyz, inpos
+	mov r0.w, k.yyyy
+	dp4 r1.x, mvp[0], r0
+	dp4 r1.y, mvp[1], r0
+	dp4 r1.z, mvp[2], r0
+	dp4 r1.w, mvp[3], r0
+	mov outpos, r1
+	dp4 r3.x, map[0], r0
+	dp4 r3.y, map[1], r0
+	mov r3.zw, k.zzzz
+	mov outtc0, r3
+	dp4 r4.x, edge[0], r0
+	mov r4.yzw, k.zzzz
+	mov outtc1, r4
+	; surfaces turned from the light have no shadow; ones without a normal do
+	mov r2.xyz, innrm
+	dp3 r5.x, sun[0], r2
+	dp3 r5.y, r2, r2
+	mul r5.y, m.x, r5.y
+	min r5.y, k.y, r5.y
+	add r5.y, k.y, -r5.y
+	add r5.x, r5.x, r5.y
+	mul r5.x, k.w, r5.x
+	max r5.x, k.x, r5.x
+	min r5.x, k.y, r5.x
+	; mist lies over a shadow too
+	mov r6.x, r1.w
+	max r6.x, m.y, r6.x
+	rcp r6.x, r6.x
+	mul r6.x, fog[0].w, r6.x
+	add r6.x, fog[0].z, r6.x
+	max r6.x, fog[0].x, r6.x
+	min r6.x, fog[0].y, r6.x
+	mul r5.x, r6.x, r5.x
+	mov r7.xyz, k.xxxx
+	mul r7.w, sun[0].w, r5.x
+	mov outclr, r7
+	end
+.end

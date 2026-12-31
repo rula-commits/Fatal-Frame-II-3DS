@@ -642,6 +642,44 @@ index 14dc278..3883a93 100644
      /* The same test, a corner at a time in four lanes. */
      const float32x4_t c0 = vld1q_f32(matClip[0]), c1 = vld1q_f32(matClip[1]);
      const float32x4_t c2 = vld1q_f32(matClip[2]), c3 = vld1q_f32(matClip[3]);
+diff --git a/zero_rom/zero2np/src/graphics/graph3d/gra3dMisc.c b/zero_rom/zero2np/src/graphics/graph3d/gra3dMisc.c
+index 7f0aa69..cee89da 100644
+--- a/zero_rom/zero2np/src/graphics/graph3d/gra3dMisc.c
++++ b/zero_rom/zero2np/src/graphics/graph3d/gra3dMisc.c
+@@ -238,6 +238,9 @@ void gra3dPrelight(void)
+  *  (world space) and light, then run the shadow draw.  The model must be a
+  *  non-preset (runtime) SGD.
+  * ------------------------------------------------------------------------ */
++#ifdef __3DS__
++extern "C" int PortShadowSane(const float (*box)[4], const float *pos, const float *dir, const float *colour, int kind_ok); /* port/renderer_3ds.cpp */
++#endif
+ void gra3dDrawSGDShadow(SGDFILEHEADER *pSGDTop, SGDCOORDINATE *pCoord, G3DLIGHT *pLight, float (*avBBWorld)[4])
+ {
+     if (pSGDTop != NULL)
+@@ -245,6 +248,13 @@ void gra3dDrawSGDShadow(SGDFILEHEADER *pSGDTop, SGDCOORDINATE *pCoord, G3DLIGHT
+         /* "shadow model is expected No-Preset model" */
+         G3DRETURN(!sgdIsPresetData(pSGDTop), "shadow model is expected No-Preset model");
+ 
++#ifdef __3DS__
++        if (!PortShadowSane((const float (*)[4])avBBWorld, pLight->vPosition, pLight->vDirection, pLight->vDiffuse,
++                            pLight->Type == G3DLIGHT_DIRECTIONAL || pLight->Type == G3DLIGHT_SPOT))
++        {
++            return;
++        }
++#endif
+         gra3dshadowSetBoundingBox(avBBWorld, g_matUnit);
+         gra3dshadowSetLight(pLight);
+         gra3dshadowDrawSGD(pSGDTop, pCoord, -1);
+@@ -456,7 +466,9 @@ void gra3dDrawSGDShadowCharacter(ANI_CTRL *pAC, SGDCOORDINATE *pCoord, float (*a
+ 
+     if (pAC != NULL)
+     {
++#ifndef __3DS__ /* PORT: an outline needs none of her textures */
+         SendEneVram(pAC->mdl_p, ENE_VADR);
++#endif
+ 
+         if (debug_var.shadow_model_disp != 0)
+         {
 diff --git a/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c b/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c
 index 7df8664..6eba916 100644
 --- a/zero_rom/zero2np/src/graphics/graph3d/gra3dSGD.c
@@ -827,6 +865,74 @@ index 7df8664..6eba916 100644
  #ifdef __vita__
      VitaMeshModelScope mesh_scope;
  #endif
+diff --git a/zero_rom/zero2np/src/graphics/graph3d/gra3dShadow.c b/zero_rom/zero2np/src/graphics/graph3d/gra3dShadow.c
+index 547a6e7..2105ce0 100644
+--- a/zero_rom/zero2np/src/graphics/graph3d/gra3dShadow.c
++++ b/zero_rom/zero2np/src/graphics/graph3d/gra3dShadow.c
+@@ -891,6 +891,13 @@ static void CalcShadowHeight(float (*bbox)[4])
+     float            tmpvec[4];
+     sceVu0IVECTOR    itmp;
+ 
++#ifdef __3DS__
++    /* PORT: the size worked out below is written over at once, and a box over about
++     * 8500 units sent g3dLogi2() round for ever: it only ends on a power of two. */
++    s_RenderTarget.SetWidth(0x100);
++    s_RenderTarget.SetHeight(0x100);
++    return;
++#endif
+     /* size from the diagonal length of the box */
+     sceVu0SubVector(tmpvec, bbox[0], bbox[7]);
+     sceVu0MulVector(tmpvec, tmpvec, tmpvec);
+@@ -1127,14 +1134,23 @@ static void _RenderShadow(SGDFILEHEADER *pSGDTop, SGDCOORDINATE *pCoord, int iOb
+     iWidth  = s_RenderTarget.GetWidth();
+     iHeight = s_RenderTarget.GetHeight();
+ 
++#ifndef __3DS__ /* PORT: a picture in the PS2's memory, which nothing here looks at */
+     s_RenderTarget.Begin();
+     s_RenderTarget.Clear();
++#endif
+ 
+     aGPA1[0].DATA = 0x3001b;
+     aGPA1[0].ADDR = SCE_GS_TEST_1;
+     aGPA1[1].DATA = (long)(iWidth - 2) << 0x10 | (long)(iHeight - 2) << 0x30 | 0x100000001;
+     aGPA1[1].ADDR = SCE_GS_SCISSOR_1;
++#ifdef __3DS__
++    /* PORT: not the window of the shadow's own picture.  End(), left out below, is
++     * what put the old one back: without it all that was drawn later in the step
++     * (the filament, texts, fades) was cut off outside the top left 256x256. */
++    gra3dSetGsRegisters(aGPA1, 1);
++#else
+     gra3dSetGsRegisters(aGPA1, 2);
++#endif
+ 
+     /* PORT: the caster draw.  s_RenderTarget is GS memory the host does not
+      * emulate, so instead of writing into it these draws are tagged and
+@@ -1144,7 +1160,9 @@ static void _RenderShadow(SGDFILEHEADER *pSGDTop, SGDCOORDINATE *pCoord, int iOb
+     MioPan_RendererShadowBeginCaster();
+     _gra3dDrawSGD(pSGDTop, SRT_REALTIME, pCoord, iObjectIndex);
+     MioPan_RendererShadowEndCaster();
++#ifndef __3DS__
+     s_RenderTarget.End();
++#endif
+ }
+ 
+ static void _DrawShadow(GRA3DCAMERA *pCamera, float ax, float ay)
+@@ -1171,8 +1189,15 @@ static void _DrawShadow(GRA3DCAMERA *pCamera, float ax, float ay)
+      * alpha -- the light's diffuse luminance at the shadow target over sqrt(3),
+      * halved -- which VU1 reads out of the scratchpad as a 0..255 byte and
+      * modulates the projected texture with. */
++#ifdef __3DS__
++    /* PORT: of 128.  It is the GS's alpha, where 128 is all of it, and _CalcColor() halves
++     * a full light to 127 for that.  Of 255, every shadow was half as dark as on the PS2. */
++    MioPan_RendererShadowSetStrength(
++        (float)s_pScratchpadLayout->Vu1Mem.Direct.ivColor[3] / 128.0f);
++#else
+     MioPan_RendererShadowSetStrength(
+         (float)s_pScratchpadLayout->Vu1Mem.Direct.ivColor[3] / 255.0f);
++#endif
+     /* PORT: what the VU1 program culls receiver triangles by -- the projector
+      * z (s_matIP's z row; below 0 between the caster and the light), the light
+      * direction (matLIP's w column) and the camera's side of each face. */
 diff --git a/zero_rom/zero2np/src/graphics/motion/mime.c b/zero_rom/zero2np/src/graphics/motion/mime.c
 index 1d58287..0a0de8b 100644
 --- a/zero_rom/zero2np/src/graphics/motion/mime.c
@@ -1793,11 +1899,42 @@ index 9fe27ea..d26f38c 100644
              MapAnimOne(i, *MapAnimCtl[i].mat,
                         MapAnimCtl[i].flg & MAPANIM_FLG_NOLOCAL);
          }
+diff --git a/zero_rom/zero2np/src/ingame/map/MapDoor.c b/zero_rom/zero2np/src/ingame/map/MapDoor.c
+index 24aa9a8..e30b997 100644
+--- a/zero_rom/zero2np/src/ingame/map/MapDoor.c
++++ b/zero_rom/zero2np/src/ingame/map/MapDoor.c
+@@ -2051,3 +2051,15 @@ void MapDoorAllPreRender(int room_no)
+         }
+     }
+ }                                                                       /* 962 */
++
++#ifdef __3DS__
++/* PORT: for the note of a glitch (MapPut.c). */
++bool MapDoorIsHdl(const void *hdl)
++{
++    for (int i = 0; i < MAPDOOR_LIST_NUM; i++)
++    {
++        if (MapDoorList[i].buff_id[0] != -1 && MapDoorList[i].hdl == hdl) return true;
++    }
++    return false;
++}
++#endif
 diff --git a/zero_rom/zero2np/src/ingame/map/MapDraw.c b/zero_rom/zero2np/src/ingame/map/MapDraw.c
-index 6307849..eede8c4 100644
+index 6307849..6a59130 100644
 --- a/zero_rom/zero2np/src/ingame/map/MapDraw.c
 +++ b/zero_rom/zero2np/src/ingame/map/MapDraw.c
-@@ -642,6 +642,7 @@ void MapDrawRoomOne(MLOAD_HEAD *hp, GRA3DLIGHTDATA *lp)
+@@ -574,6 +574,10 @@ void MapDrawShadowOne(MLOAD_HEAD *hp, GRA3DLIGHTDATA *lp)
+  * frame: everything off, the player's flashlight back on, then the projector
+  * spot if the scene has one -- with its direction negated, because gra3d wants
+  * the direction light travels and the projector stores where it points. */
++#ifdef __3DS__
++extern int port_report; /* port/renderer_3ds.cpp */
++extern "C" void PortReportThing(const char *kind, int number, const float *at, int flags, const char *why);
++#endif
+ void MapDrawRoomOne(MLOAD_HEAD *hp, GRA3DLIGHTDATA *lp)
+ {                                                                       /* 502 */
+     if (hp->labelID < 0)                                                /* 502 */
+@@ -642,11 +646,18 @@ void MapDrawRoomOne(MLOAD_HEAD *hp, GRA3DLIGHTDATA *lp)
          _gra3dDrawSGD((SGDFILEHEADER *)hp->model_addr, SRT_REALTIME, nullptr, -1);
      }
  
@@ -1805,6 +1942,17 @@ index 6307849..eede8c4 100644
      if (GetSdwSrcDrawFLG() != 0)                                        /* 554 */
      {
          MapDrawShadowOne(hp, lp);
+     }
+ 
++#ifdef __3DS__
++    if (port_report >= 2)
++    {
++        PortReportThing("room", hp->labelID, hp->pos, (GetRoomDrawFLG() != 0) | (GetSdwSrcDrawFLG() != 0) << 1, nullptr);
++    }
++#endif
+     gra3dshadowAddProjectModel((SGDFILEHEADER *)hp->model_addr);        /* 567 */
+ }                                                                       /* 573 */
+ 
 diff --git a/zero_rom/zero2np/src/ingame/map/MapObjReg.c b/zero_rom/zero2np/src/ingame/map/MapObjReg.c
 index c67e195..34fe368 100644
 --- a/zero_rom/zero2np/src/ingame/map/MapObjReg.c
@@ -1837,20 +1985,23 @@ index c67e195..34fe368 100644
      aGPA[0].DATA = 0x5360b;
      g3dSetGsRegisters(aGPA, 1, 1);
 diff --git a/zero_rom/zero2np/src/ingame/map/MapPut.c b/zero_rom/zero2np/src/ingame/map/MapPut.c
-index 87f5bd1..baacfd9 100644
+index 87f5bd1..9482904 100644
 --- a/zero_rom/zero2np/src/ingame/map/MapPut.c
 +++ b/zero_rom/zero2np/src/ingame/map/MapPut.c
-@@ -13,6 +13,9 @@
+@@ -13,6 +13,12 @@
   *  used as an on-disc structure.
   * ======================================================================== */
  
 +#ifdef __3DS__
 +#include <algorithm>
++extern int port_report; /* port/renderer_3ds.cpp */
++extern "C" void PortReportThing(const char *kind, int number, const float *at, int flags, const char *why);
++bool MapDoorIsHdl(const void *hdl); /* MapDoor.c */
 +#endif
  #include "MapPut.h"
  #include "../../common/utility2.h"            /* PRINT_ERROR */
  
-@@ -460,6 +463,10 @@ static MAPPUT_OBJ *MapPutSort(void)
+@@ -460,6 +466,10 @@ static MAPPUT_OBJ *MapPutSort(void)
      {
          return nullptr;
      }
@@ -1861,7 +2012,7 @@ index 87f5bd1..baacfd9 100644
  
      for (lp = MapPutSt; lp != nullptr; lp = lp->next)
      {
-@@ -467,7 +474,9 @@ static MAPPUT_OBJ *MapPutSort(void)
+@@ -467,7 +477,9 @@ static MAPPUT_OBJ *MapPutSort(void)
          if (MapPutDrawOK(lp) >= 0)
          {
              drawable++;
@@ -1871,7 +2022,7 @@ index 87f5bd1..baacfd9 100644
              float o_pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
              float (*mat)[4];
  
-@@ -480,12 +489,26 @@ static MAPPUT_OBJ *MapPutSort(void)
+@@ -480,12 +492,26 @@ static MAPPUT_OBJ *MapPutSort(void)
                  mat = *lp->mp;
              }
  
@@ -1898,7 +2049,7 @@ index 87f5bd1..baacfd9 100644
              MAPPUT_OBJ *wp = st;
              MAPPUT_OBJ *bp = nullptr;
              while (wp != nullptr)
-@@ -512,6 +535,17 @@ static MAPPUT_OBJ *MapPutSort(void)
+@@ -512,6 +538,17 @@ static MAPPUT_OBJ *MapPutSort(void)
          }
      }
  
@@ -1916,6 +2067,38 @@ index 87f5bd1..baacfd9 100644
      MioPan_ProfilerAddCounter(MIOPAN_PROFILER_COUNTER_MAPPUT_CANDIDATES,
                                candidates);
      MioPan_ProfilerAddCounter(MIOPAN_PROFILER_COUNTER_MAPPUT_DRAWABLE,
+@@ -541,6 +578,17 @@ void MapPutDraw(void)
+ 
+     MapLightSetPlayerOnly();
+ 
++#ifdef __3DS__
++    if (port_report >= 2) /* those the game itself leaves out */
++    {
++        for (MAPPUT_OBJ *op = MapPutSt; op != nullptr; op = op->next)
++        {
++            static const char *const why[6] = {"", "switched off", "hidden in the viewfinder", "for the viewfinder only", "left out of photos", "for photos only"};
++            const int ok = MapPutDrawOK(op);
++            if (ok < 0) PortReportThing(MapDoorIsHdl(op) ? "door left out" : "left out", (int)(op - &MapPutList[0]), op->mat[3], op->flg, why[-ok]);
++        }
++    }
++#endif
+     while (lp != nullptr)
+     {
+         int l_flg = 0;
+@@ -604,6 +652,13 @@ void MapPutDraw(void)
+             gra3dApplyLight();
+         }
+ 
++#ifdef __3DS__
++        if (port_report >= 2)
++        {
++            const float *at = (lp->flg & MAPPUT_MATRIX_PTR) != 0 && lp->mp != nullptr ? (*lp->mp)[3] : lp->mat[3];
++            PortReportThing(lp->addr != nullptr && MapDoorIsHdl(lp) ? "door" : "thing", (int)(lp - &MapPutList[0]), at, lp->flg, nullptr);
++        }
++#endif
+         lp = lp->next_draw;
+     }
+ 
 diff --git a/zero_rom/zero2np/src/ingame/map/MapSky.c b/zero_rom/zero2np/src/ingame/map/MapSky.c
 index deb3bf1..03012d0 100644
 --- a/zero_rom/zero2np/src/ingame/map/MapSky.c
@@ -1946,21 +2129,93 @@ index deb3bf1..03012d0 100644
      {
          MapSkyAdvanceDomeFrame(&MapSkyDp->sky_stat[1]);
 diff --git a/zero_rom/zero2np/src/ingame/map/MhCtl.c b/zero_rom/zero2np/src/ingame/map/MhCtl.c
-index 0c9bf91..355ec1e 100644
+index 0c9bf91..8bc3b63 100644
 --- a/zero_rom/zero2np/src/ingame/map/MhCtl.c
 +++ b/zero_rom/zero2np/src/ingame/map/MhCtl.c
-@@ -236,6 +236,11 @@ void MhCtlDrawShadow(void)
+@@ -227,6 +227,12 @@ int MhCtlMain(int area_no)
+     return 0;
+ }
+ 
++#ifdef __3DS__
++extern "C" int  PortShadowsWanted(void); /* port/renderer_3ds.cpp */
++extern "C" void PortShadowsDone(void);
++extern "C" const char *volatile port_where; /* port/main_3ds.cpp: for the watchdog */
++#endif
++
+ void MhCtlDrawShadow(void)
+ {
+     if (s_bDrewShadow != 0)
+@@ -236,6 +242,15 @@ void MhCtlDrawShadow(void)
  
      s_bDrewShadow = 1;
  
 +#ifdef __3DS__
-+    /* PORT: the 3DS renderer draws no shadows yet, so do not build them. */
-+    return;
++    /* PORT: characters' shadows only, and none for a step that is not shown. */
++    if (!PortShadowsWanted())
++    {
++        return;
++    }
++    gra3dLightEnablePush();
 +#endif
 +
      int bInFinder = PlayerModeIsFinder();
      if (bInFinder == 0)
      {
+@@ -263,22 +278,40 @@ void MhCtlDrawShadow(void)
+ 
+                 if (g_gra3dShadowDebug.bDrawObjectShadow != 0 &&
+                     GetSdwDrawFLG() != 0)
++#ifdef __3DS__
++                    /* PORT: every object against every room piece: too dear here. */
++                    if (0)
++#endif
+                 {
+                     gra3dDrawSGDShadowEveryObject(
+                         (SGDFILEHEADER *)hp->shadow_addr, &plyr_wrk.fl);
+                 }
+ 
++#ifndef __3DS__ /* PORT: with the furniture's left out, she has one here too */
+                 drew_room_shadow = 1;
++#endif
+             }
+         }
+ 
+         if (drew_room_shadow == 0)
+         {
++#ifdef __3DS__
++            port_where = "the player's shadow";
++#endif
+             playerDrawShadow();
+         }
+     }
+ 
++#ifdef __3DS__
++    port_where = "the sister's shadow";
++#endif
+     sisterDrawShadow();
++#ifdef __3DS__
++    port_where = "after the shadows";
++    PortShadowsDone();
++    gra3dLightEnablePop();
++    gra3dApplyLight();
++#endif
+ }
+ 
+ void MhCtlSetVuFlush(void)
+@@ -310,7 +343,13 @@ int MhCtlDraw(void)
+             DbFurnPreProc();
+         }
+ 
++#ifdef __3DS__
++        port_where = "the room";
++#endif
+         MapDrawRoom();
++#ifdef __3DS__
++        port_where = "doors and furniture";
++#endif
+         MapPutDraw();
+         MhCtlDrawShadow();
+     }
 diff --git a/zero_rom/zero2np/src/ingame/map/RegDat.c b/zero_rom/zero2np/src/ingame/map/RegDat.c
 index f1f5d67..cc89b59 100644
 --- a/zero_rom/zero2np/src/ingame/map/RegDat.c
@@ -3368,7 +3623,7 @@ index e37fe69..d040231 100644
  }
  
 diff --git a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
-index 6798189..ba2c64d 100644
+index 6798189..db3ad30 100644
 --- a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
 +++ b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
 @@ -1,8 +1,10 @@
@@ -3383,18 +3638,20 @@ index 6798189..ba2c64d 100644
  #include <atomic>
  #include <psp2/kernel/threadmgr.h>
  
-@@ -19,6 +21,10 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
+@@ -19,6 +21,12 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
  #include "miopan/gs/miopan_gs_c.h"
  #include "miopan/miopan_profiler.h"
  #include "miopan_renderer.h"
 +#ifdef __3DS__
 +#include "stream_3ds.h"
 +#include "draw_core_3ds.h"
++extern "C" void PortShadowReceive(unsigned mesh, const float *bounds, const float *world, int first_vertex,
++                                  int vertex_count, int first_index, int index_count);
 +#endif
  
  #include <SDL3/SDL_cpuinfo.h>
  #include <SDL3/SDL_mutex.h>
-@@ -33,6 +39,7 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
+@@ -33,6 +41,7 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
  #include <cstdlib>
  #include <deque>
  #include <optional>
@@ -3402,7 +3659,7 @@ index 6798189..ba2c64d 100644
  #include <unordered_map>
  #include <vector>
  
-@@ -1003,7 +1010,22 @@ int BuildFragmentLightState(MioPanLightState *state,
+@@ -1003,7 +1012,22 @@ int BuildFragmentLightState(MioPanLightState *state,
          return 0;
      }
  
@@ -3426,7 +3683,7 @@ index 6798189..ba2c64d 100644
      gra3dSnapshotVu1Lighting(&vu);
  
      int terms;
-@@ -1031,6 +1053,14 @@ int BuildFragmentLightState(MioPanLightState *state,
+@@ -1031,6 +1055,14 @@ int BuildFragmentLightState(MioPanLightState *state,
  
      ExpandVu1Snapshot(state, vu);
      state->config[2] = terms;
@@ -3441,7 +3698,7 @@ index 6798189..ba2c64d 100644
  
      /* Widen whichever positional types the shader is about to evaluate, past
       * the three lanes _SelectLightByType() left in the snapshot.  Anything the
-@@ -1876,6 +1906,16 @@ void AppendRuntimePreloadedMesh(unsigned int stream,
+@@ -1876,6 +1908,16 @@ void AppendRuntimePreloadedMesh(unsigned int stream,
   *  resident unit is the streamed unit by construction; all that changes is
   *  where its vertices live.
   * ======================================================================== */
@@ -3458,7 +3715,7 @@ index 6798189..ba2c64d 100644
  struct ResidentPresetUnit
  {
      /* The VUVN latched when this unit was decoded.  A walker that hands over
-@@ -1888,6 +1928,7 @@ struct ResidentPresetUnit
+@@ -1888,6 +1930,7 @@ struct ResidentPresetUnit
  #ifdef __vita__
      float bounds[6];            /* object space: min x y z, max x y z */
      PacketNote packet;
@@ -3466,7 +3723,7 @@ index 6798189..ba2c64d 100644
  #endif
  };
  
-@@ -2014,6 +2055,11 @@ inline UnitSlot &UnitSlotOf(const SGDPROCUNITHEADER *mesh)
+@@ -2014,6 +2057,11 @@ inline UnitSlot &UnitSlotOf(const SGDPROCUNITHEADER *mesh)
  }
  #endif
  
@@ -3478,7 +3735,7 @@ index 6798189..ba2c64d 100644
  void SweepIdleResidentModels(unsigned long long frame)
  {
      if (frame < s_resident_last_sweep + kResidentSweepInterval)
-@@ -2021,10 +2067,15 @@ void SweepIdleResidentModels(unsigned long long frame)
+@@ -2021,10 +2069,15 @@ void SweepIdleResidentModels(unsigned long long frame)
          return;
      }
      s_resident_last_sweep = frame;
@@ -3495,7 +3752,7 @@ index 6798189..ba2c64d 100644
          {
              MioPan_RendererReleaseResidentMesh(it->second.mesh);
              it = s_resident_models.erase(it);
-@@ -2050,6 +2101,9 @@ void SweepIdleResidentModels(unsigned long long frame)
+@@ -2050,6 +2103,9 @@ void SweepIdleResidentModels(unsigned long long frame)
              ++it;
          }
      }
@@ -3505,7 +3762,7 @@ index 6798189..ba2c64d 100644
  }
  
  /* The streamed path's normal, as EncodeMeshNormal() leaves it: unit length,
-@@ -2569,6 +2623,9 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
+@@ -2569,6 +2625,9 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
      ResidentPresetModel &model = RegisterResidentPresetModel(owner, frame);
  #ifdef __vita__
      UnitSlot &slot = UnitSlotOf(mesh);
@@ -3515,7 +3772,7 @@ index 6798189..ba2c64d 100644
      if (g_vitaOpt7 && slot.mesh == mesh && slot.generation == s_unit_generation &&
          slot.model == &model && slot.unit->vuvn == vuvn && model.mesh != 0)
      {
-@@ -2911,6 +2968,33 @@ Tim2Source &RegisterTim2Source(void *source, int kind)
+@@ -2911,6 +2970,33 @@ Tim2Source &RegisterTim2Source(void *source, int kind)
      return found->second;
  }
  
@@ -3549,7 +3806,7 @@ index 6798189..ba2c64d 100644
  void RetireTim2Source(const void *source)
  {
      const auto found = s_tim2_sources.find(source);
-@@ -3167,6 +3251,96 @@ void VerifyPacketNote(const SGDPROCUNITHEADER *mesh, const _SGDVUMESHCOLORDATA *
+@@ -3167,6 +3253,96 @@ void VerifyPacketNote(const SGDPROCUNITHEADER *mesh, const _SGDVUMESHCOLORDATA *
  }
  #endif
  
@@ -3646,7 +3903,7 @@ index 6798189..ba2c64d 100644
  extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
                                               SGDPROCUNITHEADER *vuvn,
                                               SGDPROCUNITHEADER *mesh,
-@@ -3190,7 +3364,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3190,7 +3366,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
      int                   static_vertex_count;
      int                   fragment_terms;
      bool                  fragment_lighting;
@@ -3658,7 +3915,26 @@ index 6798189..ba2c64d 100644
  
      if (owner == nullptr || vuvn == nullptr || mesh == nullptr ||
          local_world == nullptr)
-@@ -3397,6 +3575,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3327,6 +3507,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+     /* A shadow receiver's pipeline takes neither the colours nor the lights,
+      * so neither is built for one. */
+     const bool receiver = MioPan_RendererShadowReceiverActive() != 0;
++#ifdef __3DS__
++    if (receiver) /* its geometry alone, from the chip's own copy (port/gfx_3ds.cpp) */
++    {
++        if (have_resident)
++        {
++            PortShadowReceive(resident_mesh, resident.bounds, local_world,
++                              (int)resident.first_vertex, (int)resident.vertex_count,
++                              (int)resident.first_index, (int)resident.index_count);
++        }
++        return;
++    }
++#endif
+     fragment_terms =
+         receiver ? 0 : BuildFragmentLightState(&fragment_lights, local_world);
+     fragment_lighting = fragment_terms != 0;
+@@ -3397,6 +3589,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
                           fragment_lighting ? &fragment_lights : nullptr,
                           receiver);
  
@@ -3677,7 +3953,7 @@ index 6798189..ba2c64d 100644
      {
          /* For the colour walk only, as the kernel lights through it. */
          std::optional<HostWorldTransform> world;
-@@ -3633,7 +3823,344 @@ static bool DrawRuntimeMeshIndexed(const sceGsTex0 *tex0,
+@@ -3633,7 +3837,344 @@ static bool DrawRuntimeMeshIndexed(const sceGsTex0 *tex0,
      return true;
  }
  
@@ -4023,7 +4299,7 @@ index 6798189..ba2c64d 100644
  namespace
  {
  /* The vertices of one moving unit, to be copied into stream memory. */
-@@ -3998,7 +4525,11 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -3998,7 +4539,11 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      sceGsTex0             tex0_value;
      const sceGsTex0      *tex0;
      RUNTIME_VERTEX_COLORS &colors = s_mesh_decode_scratch.lighting;
@@ -4035,7 +4311,7 @@ index 6798189..ba2c64d 100644
      int                   mesh_type;
      int                   mesh_family;
      int                   num_mesh;
-@@ -4047,7 +4578,7 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4047,7 +4592,7 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      const MioPanLightState *fragment_lights_p =
          fragment_lighting ? &fragment_lights : nullptr;
  
@@ -4044,7 +4320,7 @@ index 6798189..ba2c64d 100644
      /* Unlit debug views and white meshes stay on the CPU path. */
      if (!fragment_lighting && !g_dbg_nolighting && !g_dbg_flatcolor && VitaLitEnabled() &&
          MioPan_RendererGetIndexedStreams())
-@@ -4068,6 +4599,21 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4068,6 +4613,21 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      }
  #endif
  
@@ -4066,7 +4342,7 @@ index 6798189..ba2c64d 100644
      if (mesh_family == 0x80 || mesh_family == 0x82)
      {
          BuildRuntimeVertexColors(
-@@ -4087,6 +4633,13 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4087,6 +4647,13 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
              fragment_lights_p);
      }
  
@@ -4080,7 +4356,7 @@ index 6798189..ba2c64d 100644
      if (DrawRuntimeMeshIndexed(tex0, bound_texture, vuvn, mesh, mesh_family,
                                 local_world, fragment_lights_p, post_positions,
                                 post_normals, colors))
-@@ -4424,6 +4977,30 @@ void MioPan_Graph3dDrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4424,6 +4991,30 @@ void MioPan_Graph3dDrawRuntimeMesh(SGDFILEHEADER *owner,
      DrawRuntimeMesh(owner, vuvn, mesh, local_world, nullptr, nullptr);
  }
  

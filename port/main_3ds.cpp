@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <exception>
 #include <SDL3/SDL.h>
+#include "panel_3ds.h"
 #include "gfx_3ds.h"
 #include "present_3ds.h"
 #include "draw_core_3ds.h"
@@ -172,17 +173,14 @@ void VitaLogMemory(const char *tag)
 
 /* ---- the bottom screen while playing --------------------------------------- */
 extern "C" int PortSoundState(void);
-static bool s_panel_soon;
 static bool s_panel_up; /* from then on our lines go to the log only */
 static bool PanelUp(void) { return s_panel_up; }
 static int  s_bright;
-static int  s_blend = 0;
+extern int port_report; /* renderer_3ds.cpp: 1 asks for a list of all that the next picture holds */
 extern "C" int port_draw_all; /* gra3dBoundingBox.c */
 /* The SAVE button: asked for by a finger, answered inside the game's frame. */
 extern "C" const char *PortSaveHere(void); /* map_3ds.cpp */
 static bool        s_save_asked;
-static const char *s_save_note = "";
-static int         s_save_note_left; /* seconds it stays */
 /* ---- the camera page: view, zoom, and a pad to look round with ---------------
  * The views are MioPan's (ingame/camera/third_person_camera.c, first_person_camera.c). */
 extern "C" void PortViewSet(int view);
@@ -192,7 +190,7 @@ extern "C" void (*__system_retAddr)(void);
 static int   s_view;         /* 0 the game's, 1 behind her, 2 her eyes */
 static float s_zoom = 1.0f;  /* 0.75..3 */
 static float s_height;       /* of the camera over where it would be: -450..700 */
-static bool  s_camera_page, s_camera_drawn;
+static int   s_page; /* PanelPage */
 static float s_view_dx, s_view_dy;
 static bool  s_view_behind;
 extern "C" int PortViewDrag(float *yaw, float *pitch)
@@ -216,13 +214,12 @@ extern "C" float PortViewHeight(void) { return s_height; }
 extern "C" const char *PortFreezeBlocked(void); /* map_3ds.cpp */
 static bool  s_freeze, s_frozen, s_freeze_again, s_photo_asked;
 static float s_kept_zoom, s_kept_height;
-static char  s_page_note[41];
+static char  s_page_note[64];
 static u64   s_page_note_until;
 static void PageNote(const char *text)
 {
     snprintf(s_page_note, sizeof s_page_note, "%s", text);
-    s_page_note_until = osGetTime() + 7000;
-    s_panel_soon = true;
+    s_page_note_until = osGetTime() + 5000;
 }
 extern "C" int  PortFreezeWanted(void) { return s_freeze; }
 extern "C" int  PortFreezeAgain(void)
@@ -246,15 +243,15 @@ extern "C" void PortFreezeIs(int on)
         s_freeze = false;
     }
     s_view_dx = s_view_dy = 0.0f;
-    s_camera_drawn = false;
-    s_panel_soon = true;
+    if (on) s_page = kPageCamera;
     VitaLog("photo view %s", on ? "on" : "off");
 }
+static void CircleRead(circlePosition *c); /* the pad, or the demo's */
 /* A step's walk of the camera; L and R take it down and up. */
 extern "C" void PortFreezeMove(float *forward, float *right)
 {
     circlePosition c;
-    hidCircleRead(&c);
+    CircleRead(&c);
     const float x = c.dx / 155.0f, y = c.dy / 155.0f, much = sqrtf(x * x + y * y);
     const float speed = much < 0.15f ? 0.0f : much > 1.0f ? 40.0f / much : 40.0f * much;
     *forward = y * speed;
@@ -263,57 +260,103 @@ extern "C" void PortFreezeMove(float *forward, float *right)
     const float lift = (held & KEY_R ? 20.0f : 0.0f) - (held & KEY_L ? 20.0f : 0.0f);
     if (lift != 0.0f) {
         s_height = fmaxf(-450.0f, fminf(700.0f, s_height + lift));
-        s_panel_soon = true;
     }
 }
 /* The newest picture, without the bars at its sides, to the SD card.  A wide one has
- * twice the columns: each line goes in twice, so that it keeps its shape. */
-static void SavePhoto(void)
+ * twice the columns: each line goes in twice, so that it keeps its shape.  The game's thread
+ * only copies the picture.  The card is a thread of its own: test 44 stood still
+ * while the demo saved one: 17.8 seconds for one photo, a kilobyte at a time. */
+static struct { u8 *rows; int w, h, number; bool ok; } s_shot;
+static int    s_shot_state; /* 0 none, 1 being written, 2 done */
+static Thread s_shot_thread;
+static void PhotoWriter(void *)
 {
-    static int number = 1;
-    int        columns = 400;
-    char       path[64];
-    const u8  *pic = PresentLast(&columns);
-    if (pic == NULL) return;
+    char path[64];
+    int  number = s_shot.number;
+    const int bytes = s_shot.w * s_shot.h * 3;
     mkdir(DATA_DIR "photos", 0777);
-    for (;; number++) {
+    for (; number < 1000; number++) {
+        struct stat st;
         snprintf(path, sizeof path, DATA_DIR "photos/photo_%03d.bmp", number);
-        if (access(path, F_OK) != 0) break;
+        if (stat(path, &st) != 0) break;
     }
-    const int k = columns / 400, w = 320 * k, h = 240 * k, line = w * 3;
-    u8 *rows = (u8 *)malloc(line * h);
-    FILE *f = rows ? fopen(path, "wb") : NULL;
+    VitaLog("photo %03d: opening the file", number);
+    FILE *f = number < 1000 ? fopen(path, "wb") : NULL;
     bool ok = f != NULL;
+    static char buffer[65536]; /* the library's own holds 1 KB, and the card takes 20 ms for each time it is asked */
+    if (ok) setvbuf(f, buffer, _IOFBF, sizeof buffer);
     if (ok) {
-        for (int y = 0; y < h; y++) {      /* a BMP goes up from the bottom, as the screen's columns do */
-            u8 *to = rows + y * line;
-            const u8 *from = pic + (40 * k * 240 + y / k) * 3;
-            for (int x = 0; x < w; x++, from += 240 * 3, to += 3) memcpy(to, from, 3);
-        }
         u8 head[54] = {'B', 'M'};
-        const u32 size = 54 + line * h, at = 54, info = 40, bytes = line * h;
+        const u32 size = 54 + bytes, at = 54, info = 40, data = bytes;
         const u16 planes = 1, bits = 24;
         memcpy(head + 2, &size, 4);
         memcpy(head + 10, &at, 4);
         memcpy(head + 14, &info, 4);
-        memcpy(head + 18, &w, 4);
-        memcpy(head + 22, &h, 4);
+        memcpy(head + 18, &s_shot.w, 4);
+        memcpy(head + 22, &s_shot.h, 4);
         memcpy(head + 26, &planes, 2);
         memcpy(head + 28, &bits, 2);
-        memcpy(head + 34, &bytes, 4);
-        ok = fwrite(head, 1, 54, f) == 54 && fwrite(rows, 1, bytes, f) == bytes;
+        memcpy(head + 34, &data, 4);
+        ok = fwrite(head, 1, 54, f) == 54;
+        VitaLog("photo %03d: writing %d bytes", number, bytes);
+        for (int done = 0; ok && done < bytes;) { /* in pieces, so that sound and movies get their turn at the card */
+            const int n = bytes - done < 32768 ? bytes - done : 32768;
+            ok = fwrite(s_shot.rows + done, 1, n, f) == (size_t)n;
+            done += n;
+        }
+        VitaLog("photo %03d: closing the file", number);
         ok = fclose(f) == 0 && ok;
         if (!ok) remove(path);
     }
-    free(rows);
+    s_shot.number = number;
+    s_shot.ok = ok;
+    __atomic_store_n(&s_shot_state, 2, __ATOMIC_RELEASE);
+}
+static void SavePhoto(void)
+{
+    if (s_shot_state != 0) { PageNote("Still saving the last one."); return; }
+    int       columns = 400;
+    const u8 *pic = PresentLast(&columns);
+    if (pic == NULL) return;
+    const int k = columns / 400, w = 320 * k, h = 240 * k, line = w * 3;
+    if (s_shot.number == 0) s_shot.number = 1;
+    s_shot.w = w;
+    s_shot.h = h;
+    s_shot.rows = (u8 *)malloc(line * h);
+    if (s_shot.rows == NULL) { PageNote("The photo was not saved."); VitaLog("photo: no memory"); return; }
+    for (int y = 0; y < h; y++) {      /* a BMP goes up from the bottom, as the screen's columns do */
+        u8 *to = s_shot.rows + y * line;
+        const u8 *from = pic + (40 * k * 240 + y / k) * 3;
+        for (int x = 0; x < w; x++, from += 240 * 3, to += 3) memcpy(to, from, 3);
+    }
+    VitaLog("photo: copied, %dx%d", w, h);
+    s_shot_state = 1;
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    s_shot_thread = threadCreate(PhotoWriter, NULL, 16 * 1024, prio - 1, -2, false); /* it mostly waits for the card */
+    if (!s_shot_thread) PhotoWriter(NULL);
+}
+/* Once a tick: is the one being written done? */
+static void PhotoLook(void)
+{
+    if (__atomic_load_n(&s_shot_state, __ATOMIC_ACQUIRE) != 2) return;
+    if (s_shot_thread) { threadJoin(s_shot_thread, U64_MAX); threadFree(s_shot_thread); s_shot_thread = NULL; }
+    free(s_shot.rows);
+    s_shot.rows = NULL;
     char note[41];
-    snprintf(note, sizeof note, ok ? "Saved: photos/photo_%03d.bmp" : "The photo was not saved.", number);
+    snprintf(note, sizeof note, s_shot.ok ? "Saved: photos/photo_%03d.bmp" : "The photo was not saved.", s_shot.number);
     PageNote(note);
-    VitaLog("photo %03d: %s, %dx%d", number, ok ? "saved" : "NOT SAVED", w, h);
+    VitaLog("photo %03d: %s", s_shot.number, s_shot.ok ? "saved" : "NOT SAVED");
+    s_shot_state = 0;
+}
+static void PhotoStop(void) /* on leaving: a photo under way is let finish, if it does */
+{
+    if (s_shot_thread) threadJoin(s_shot_thread, 3000000000ull);
 }
 /* Once a tick. */
 static void FreezeKeys(void)
 {
+    PhotoLook();
     if (!s_frozen) { s_photo_asked = false; return; }
     if (hidKeysDown() & KEY_B) s_freeze = false;
     if (s_photo_asked || (hidKeysDown() & KEY_A)) {
@@ -355,53 +398,6 @@ static void LoadCamera(void)
     s_height = height >= -450.0f && height <= 700.0f ? height : 0.0f;
     VitaLog("camera view %d, zoom %.2f, height %.0f", view, (double)zoom, (double)s_height);
 }
-static void CameraButton(int row, int column, int width, const char *text, bool lit)
-{
-    const int left = (width - (int)strlen(text)) / 2;
-    for (int y = 0; y < 5; y++) {
-        printf("\x1b[%d;%dH%s%*s%-*s\x1b[0m", row + y, column, lit ? "\x1b[7m" : "\x1b[44m", left, "", width - left,
-               y == 2 ? text : "");
-    }
-}
-static void DrawCameraPage(const char *number)
-{
-    if (!s_camera_drawn) {
-        consoleClear();
-        printf("\x1b[1;1H>>BACK<<");
-        if (s_frozen) {
-            CameraButton(3, 1, 12, "GO ON", false);
-            CameraButton(3, 14, 12, "SAVE PHOTO", false);
-            CameraButton(3, 27, 12, "START OVER", false);
-            printf("\x1b[16;1HThe game is stopped.");
-            printf("\x1b[17;1HCircle pad move, C-stick look");
-            printf("\x1b[18;1HL down, R up");
-            printf("\x1b[19;1HA save photo, B go on");
-        } else {
-            CameraButton(16, 1, 10, s_view == 2 ? "LOOK LEVEL" : s_view == 1 ? "BEHIND HER" : "TURN BACK", false);
-            CameraButton(16, 12, 7, "RESET", false);
-            CameraButton(16, 20, 10, "FREEZE", false);
-        }
-        for (int y = 0; y < 8; y++) printf("\x1b[%d;1H\x1b[44m%29s\x1b[0m", 22 + y, "");
-        printf("\x1b[25;3H\x1b[44mDrag here to look around\x1b[0m");
-        printf("\x1b[15;32HHEIGHT");
-        s_camera_drawn = true;
-    }
-    static const char *const kViews[3] = {"ORIGINAL", "BEHIND MIO", "HER EYES"};
-    if (!s_frozen) for (int i = 0; i < 3; i++) CameraButton(3, 1 + i * 13, 12, kViews[i], s_view == i);
-    printf("\x1b[1;24H%5s a second", number);
-    printf("\x1b[21;1H%-30s", osGetTime() < s_page_note_until ? s_page_note : "");
-    printf("\x1b[9;1HZoom: %.2fx  (or use the 3D slider)", (double)s_zoom);
-    const int knob = (int)(ZoomPlace() * 34.0f + 0.5f);
-    for (int y = 0; y < 4; y++) {
-        printf("\x1b[%d;1H", 11 + y);
-        for (int x = 0; x < 38; x++) putchar(x >= knob && x < knob + 4 ? (char)0xDB : y == 1 || y == 2 ? (char)0xB0 : ' ');
-    }
-    const int at = (int)((1.0f - (s_height + 450.0f) / 1150.0f) * 11.0f + 0.5f);
-    for (int y = 0; y < 14; y++) {
-        printf("\x1b[%d;32H", 16 + y);
-        for (int x = 0; x < 7; x++) putchar(y >= at && y < at + 3 ? (char)0xDB : x >= 2 && x < 5 ? (char)0xB0 : ' ');
-    }
-}
 /* The 3D slider zooms too, when it is moved: down is as it comes, up is three times.
  * The game has no 3D for it.  The touch slider goes on from there. */
 static void SliderZoom(void)
@@ -418,112 +414,18 @@ static void SliderZoom(void)
     if (fabsf(v - last) > 0.015f || (v != last && (v == 0.0f || v == 1.0f))) {
         last = v;
         s_zoom = powf(3.0f, v);
-        s_panel_soon = true;
         settle = 30;
     } else if (settle > 0 && --settle == 0) {
         SaveCamera();
         VitaLog("3D slider: zoom %.2f", (double)s_zoom);
     }
 }
-/* A finger on the page; `first` when it has just come down. */
-static void TouchCameraPage(const touchPosition &at, bool first)
-{
-    static int what; /* 1 the slider, 2 the pad */
-    static touchPosition last;
-    if (first) {
-        what = 0;
-        if (at.py < 14) {
-            s_camera_page = false;
-            s_freeze = false;
-            s_panel_up = false;
-            s_panel_soon = true;
-        } else if (at.py < 60 && s_frozen) {
-            if (at.px < 100) s_freeze = false;
-            else if (at.px < 204) s_photo_asked = true;
-            else { s_freeze_again = true; s_zoom = 1.0f; s_height = 0.0f; s_panel_soon = true; }
-        } else if (at.py < 60) {
-            const int view = at.px < 100 ? 0 : at.px < 204 ? 1 : 2;
-            if (view != s_view) {
-                s_view = view;
-                PortViewSet(view);
-                SaveCamera();
-                VitaLog("camera view %d", view);
-                s_camera_drawn = false;
-                s_panel_soon = true;
-            }
-        } else if (at.py < 118) what = 1;
-        else if (at.px >= 240) what = 3;
-        else if (at.py < 164) {
-            if (s_frozen) {
-            } else if (at.px >= 156) {
-                const char *why = PortFreezeBlocked();
-                if (why) PageNote(why);
-                else s_freeze = true;
-            } else if (at.px < 84) s_view_behind = true;
-            else { s_zoom = 1.0f; s_height = 0.0f; s_view_behind = s_view == 0; SaveCamera(); s_panel_soon = true; }
-        } else what = 2;
-        last = at;
-    }
-    if (what == 1) {
-        ZoomTo(((int)at.px - 16) / 272.0f);
-        s_panel_soon = true;
-    } else if (what == 3) {
-        HeightTo(1.0f - ((int)at.py - 132) / 88.0f);
-        s_panel_soon = true;
-    } else if (what == 2 && !first) {
-        s_view_dx += (int)at.px - (int)last.px;
-        s_view_dy += (int)at.py - (int)last.py;
-    }
-    last = at;
-}
-
-/* The TITLE and QUIT buttons, beside the number: the first tap asks, a second does it. */
+/* The Game page's Title Screen and Quit. */
 extern "C" const char *PortTitleBlocked(void); /* map_3ds.cpp */
-static int  s_leave_asked; /* 1 title, 2 quit */
-static u64  s_leave_until;
+static int  s_ask; /* the question on the screen: 0 none, 1 title, 2 quit */
 static bool s_quit_asked;
 static bool s_title_asked;
 static u64  s_title_until;
-static void DrawLeaveButtons(void)
-{
-    const int asked = s_leave_asked != 0 && osGetTime() < s_leave_until ? s_leave_asked : 0;
-    for (int y = 0; y < 3; y++) {
-        printf("\x1b[%d;32H\x1b[7m%s\x1b[0m", 4 + y, y != 1 ? "        " : " CAMERA ");
-        printf("\x1b[%d;32H\x1b[7m%s\x1b[0m", 8 + y, y != 1 ? "        " : asked == 1 ? "  SURE? " : "  TITLE ");
-        printf("\x1b[%d;32H\x1b[7m%s\x1b[0m", 12 + y, y != 1 ? "        " : asked == 2 ? "  SURE? " : "  QUIT  ");
-    }
-}
-static void LeaveTap(int which)
-{
-    const u64 now = osGetTime();
-    s_panel_soon = true;
-    if (s_leave_asked == which && now < s_leave_until) {
-        s_leave_asked = 0;
-        s_save_note = which == 1 ? "Going to the title..." : "Closing...";
-        s_save_note_left = 3;
-        if (which == 2) { s_quit_asked = true; return; }
-        s_title_asked = true;
-        s_title_until = now + 10000;
-        return;
-    }
-    if (which == 1) {
-        if (const char *why = PortTitleBlocked()) {
-            s_save_note = why;
-            s_save_note_left = 4;
-            return;
-        }
-    }
-    s_leave_asked = which;
-    s_leave_until = now + 5000;
-    s_save_note = "Unsaved progress is lost. Tap again.";
-    s_save_note_left = 5;
-}
-static void OpenCameraPage(void)
-{
-    s_camera_page = true;
-    s_camera_drawn = false;
-    s_panel_soon = true;
-}
 /* main/main.c, once a step where the game looks for its own reset buttons. */
 extern "C" int PortTitleAsked(int locked)
 {
@@ -531,8 +433,7 @@ extern "C" int PortTitleAsked(int locked)
     if (locked) {
         if (osGetTime() > s_title_until) {
             s_title_asked = false;
-            s_save_note = "Not possible just now: try again.";
-            s_save_note_left = 4;
+            PageNote("Not just now: try again.");
         }
         return 0;
     }
@@ -540,8 +441,7 @@ extern "C" int PortTitleAsked(int locked)
     VitaLog("title button: back to the title");
     return 1;
 }
-static const char *s_note; /* in place of the brightness line */
-static int  s_wide = 2; /* 0 off, 1 on, 2 by itself; not saved */
+static int  s_wide = 2; /* 0 off, 1 on, 2 by itself */
 static bool s_narrow;   /* what AUTO has settled on */
 static bool WideNow(void) { return s_wide == 1 || (s_wide == 2 && !s_narrow); }
 static int  s_sharp = 2;
@@ -550,34 +450,15 @@ extern "C" int  MioPan_UndubAvailable(void);
 extern "C" int  MioPan_UndubGetEnabled(void);
 extern "C" void MioPan_UndubSetEnabled(int enable);
 #define VOICES_FILE DATA_DIR "voices.txt"
-static int  s_core_on = 1;
 int         port_remake_textures;
 
 extern "C" int  MioPan_InputGetGyroLook(void);
 extern "C" void MioPan_InputSetGyroLook(int enable);
-
-static void PrintControls(void)
-{
-    static const char *const kLines[] = {
-        "Circle pad / D-pad   walk",
-        "Y (hold)             run",
-        "B        confirm, take photo",
-        "A        raise / lower camera",
-        "X        menu, close map",
-        "SELECT   map      START  pause",
-        "L, R, ZL, ZR, C-stick  as on PS2",
-        "START+SELECT         quit",
-        "Hold the number: save this picture",
-        "Tap below: right brighter, left darker",
-        "Camera raised: drag here to aim",
-    };
-    for (const char *line : kLines) printf("%s\n", line);
-}
+extern "C" void MioPan_InputSetFinderAimStick(int stick);
 
 /* ---- the floor map on the bottom screen (port/map_3ds.cpp) ------------------ */
 extern "C" void PortMapWork(void);
 extern "C" void PortMapTick(int again);
-static int        s_map_wanted = 1; /* a tap goes between the map and the settings */
 static int        s_map_there;      /* the game has a map for this place */
 static bool       s_map_up, s_map_again;
 static LightEvent s_map_event;
@@ -607,6 +488,7 @@ extern "C" void PortMapSignal(void)
 }
 static void MapStop(void)
 {
+    PhotoStop();
     if (!s_map_thread) return;
     s_map_stop = true;
     LightEvent_Signal(&s_map_event);
@@ -616,72 +498,343 @@ static void MapStop(void)
 }
 extern "C" void PortMapLock(int lock) { lock ? LightLock_Lock(&s_map_lock) : LightLock_Unlock(&s_map_lock); }
 extern "C" void PortMapAvailable(int there) { s_map_there = there; }
+static void PanelFill(PanelView *v);
+/* The bottom screen has one picture, and it is on show all the time: drawn there directly,
+ * the paper was seen for a moment without its writing.  So all is drawn here, out of sight,
+ * and only the columns that came out different go to the screen. */
+static unsigned short *Screen(void) { return (unsigned short *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL); }
+static unsigned short *Canvas(void)
+{
+    static unsigned short *canvas;
+    if (!canvas) canvas = (unsigned short *)calloc(320 * 240, 2);
+    return canvas ? canvas : Screen();
+}
+static void ShowCanvas(void)
+{
+    const unsigned short *from = Canvas();
+    unsigned short       *to = Screen();
+    int first = -1, last = -1;
+    for (int x = 0; x < 320; x++) {
+        if (from != to && memcmp(to + x * 240, from + x * 240, 480) == 0) continue;
+        if (from != to) memcpy(to + x * 240, from + x * 240, 480);
+        if (first < 0) first = x;
+        last = x;
+    }
+    if (first >= 0) GSPGPU_FlushDataCache(to + first * 240, (last - first + 1) * 480);
+}
 extern "C" unsigned short *PortBottomBegin(void)
 {
     RecursiveLock_Lock(&s_lock);
-    return s_map_up ? (unsigned short *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL) : NULL;
+    return s_map_up ? Canvas() : NULL;
 }
 extern "C" void PortBottomEnd(void)
 {
-    if (s_map_up) GSPGPU_FlushDataCache(gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL), 320 * 240 * 2);
+    if (s_map_up) {
+        PanelView v;
+        PanelFill(&v);
+        PanelOverMap(Canvas(), v);
+        ShowCanvas();
+    }
+    RecursiveLock_Unlock(&s_lock);
+}
+/* ---- the menu (port/panel_3ds.cpp draws it) ---------------------------------- */
+extern "C" int  PortFinderUp(void); /* miopan_input.cpp */
+extern "C" void PortShadowsSet(int on); /* renderer_3ds.cpp */
+#define PANEL_FILE DATA_DIR "picture.txt"
+#define BRIGHT_FILE DATA_DIR "brightness.txt"
+#define AIM_FILE DATA_DIR "motion_aim.txt"
+static int   s_shadows = 1;
+static int   s_pressed;       /* PanelId under the finger */
+static float s_rate;
+static int   s_chip_now;
+static bool  s_shadows_tried; /* they have drawn for a while without trouble */
+static void  PanelAct(int id);
+#define TRY_FILE DATA_DIR "shadows_first_try.txt"
+
+static void OneWord(const char *path, const char *word)
+{
+    FILE *f = fopen(path, "w");
+    if (f) { fprintf(f, "%s\n", word); fclose(f); }
+}
+static void SavePanel(void)
+{
+    char text[32];
+    snprintf(text, sizeof text, "%d %d %d", s_wide, s_sharp, s_shadows);
+    OneWord(PANEL_FILE, text);
+}
+#include "demo_3ds.inc"
+
+static void CircleRead(circlePosition *c)
+{
+    hidCircleRead(c);
+    if (!s_demo.on) return;
+    c->dx = (s16)(s_demo.stick_x * 150.0f);
+    c->dy = (s16)(s_demo.stick_y * 150.0f);
+}
+static void LoadPanel(void)
+{
+    FILE *f = fopen(PANEL_FILE, "r");
+    int   wide, sharp, shadows;
+    if (f) {
+        if (fscanf(f, "%d %d %d", &wide, &sharp, &shadows) == 3 && wide >= 0 && wide <= 2 && sharp >= 0 && sharp <= 2)
+            s_wide = wide, s_sharp = sharp, s_shadows = shadows != 0;
+        fclose(f);
+    }
+    /* New in test 41 and never run before with the game: should the first go stop the
+     * console, the next start is without them. */
+    struct stat st;
+    if (s_shadows && stat(TRY_FILE, &st) == 0) {
+        s_shadows = 0;
+        VitaLog("shadows: the last start ended with them on trial, so they are off");
+        remove(TRY_FILE);
+        SavePanel();
+    }
+    PortShadowsSet(s_shadows);
+    GfxSetWide(WideNow());
+    GfxSetSharp(s_sharp);
+    s_demo.there = stat(DATA_DIR "demo.txt", &st) == 0;
+    static PanelView v; /* makes the paper, which takes a moment */
+    v.page = kPageGame;
+    unsigned short *nowhere = (unsigned short *)malloc(320 * 240 * 2);
+    if (nowhere) PanelDraw(nowhere, v);
+    free(nowhere);
+    VitaLog("picture %s, textures %d, shadows %s%s", s_wide == 2 ? "auto" : s_wide ? "800" : "400", s_sharp,
+            s_shadows ? "on" : "off", s_demo.there ? ", demo.txt found" : "");
+}
+/* The trial of the shadows: a mark on the card before the first, gone after a few hundred steps. */
+extern "C" void PortShadowTrial(void)
+{
+    static int n;
+    if (s_shadows_tried) return;
+    if (n == 0) OneWord(TRY_FILE, "The first shadows of this session are being drawn.");
+    if (++n < 300) return;
+    s_shadows_tried = true;
+    remove(TRY_FILE);
+    VitaLog("shadows: 300 drawn, all well");
+}
+
+static void PanelFill(PanelView *v)
+{
+    memset(v, 0, sizeof *v); /* compared as bytes */
+    v->page = s_page;
+    v->pressed = s_pressed;
+    v->map = s_map_there;
+    v->frozen = s_frozen;
+    v->demo = s_demo.there;
+    v->view = s_view;
+    v->zoom = s_zoom;
+    v->zoom_place = ZoomPlace();
+    v->height_place = (s_height + 450.0f) / 1150.0f;
+    v->wide = s_wide == 2 ? 0 : s_wide == 1 ? 1 : 2;
+    v->sharp = GfxCanSharp() ? s_sharp : -1;
+    v->shadows = s_shadows;
+    v->bright = s_bright;
+    v->aim = MioPan_InputGetGyroLook() != 0;
+    v->voices = MioPan_UndubAvailable() ? MioPan_UndubGetEnabled() != 0 : -1;
+    v->rate10 = (int)(s_rate * 10.0f + 0.5f);
+    v->chip = s_chip_now;
+    v->sound = PortSoundState();
+    v->ask = s_ask;
+    if (osGetTime() < s_page_note_until) v->note = s_page_note;
+    else if (PortFinderUp() && !s_frozen && !s_demo.on) v->note = "Drag anywhere to aim";
+    if (s_demo.on && s_demo.say[0]) v->say = s_demo.say;
+    if (s_demo.on && s_demo.ring) { v->tap = 1 + s_demo.ring / 2; v->tap_x = s_demo.x; v->tap_y = s_demo.y; }
+}
+/* Draws the menu if anything on it is not as it was.  Once a tick. */
+static void PanelRefresh(void)
+{
+    static PanelView was;
+    static char      was_note[64], was_say[64];
+    static bool      was_up;
+    if (!s_panel_up) { was_up = false; return; }
+    RecursiveLock_Lock(&s_lock);
+    PanelView v;
+    PanelFill(&v);
+    const bool words = strcmp(was_note, v.note ? v.note : "") != 0 || strcmp(was_say, v.say ? v.say : "") != 0;
+    if (!was_up || words || memcmp(&v, &was, sizeof v) != 0) {
+        const bool map = s_page == kPageMap && s_map_there && !s_ask;
+        const bool tabs = !was_up || map != s_map_up || v.pressed != was.pressed || v.page != was.page || v.tap || was.tap;
+        s_map_up = map;
+        if (!map || tabs) {
+            PanelDraw(Canvas(), v);
+            ShowCanvas();
+        }
+        if (map) s_map_again = true; /* and the map's thread paints under what lies on it */
+        was = v;
+        was_up = true;
+        snprintf(was_note, sizeof was_note, "%s", v.note ? v.note : "");
+        snprintf(was_say, sizeof was_say, "%s", v.say ? v.say : "");
+    }
     RecursiveLock_Unlock(&s_lock);
 }
 extern "C" void PortMapFrame(void) /* once a drawn picture, on the game's thread */
 {
-    const bool up = s_map_wanted && s_map_there && s_panel_up && !s_camera_page;
-    if (up != s_map_up) {
-        RecursiveLock_Lock(&s_lock);
-        s_map_up = up;
-        s_map_again = up;
-        if (up) {
-            consoleClear();
-            printf("\x1b[30;1HTap for settings  >>CAMERA<< \x1b[30;30H>>SAVE<<");
-        } else {
-            s_panel_up = false; /* drawn anew at the next count */
-            s_panel_soon = true;
-        }
-        RecursiveLock_Unlock(&s_lock);
-    }
-    const bool again = s_map_again;
-    s_map_again = false;
+    const bool again = s_map_again && s_map_up;
+    if (again) s_map_again = false;
     PortMapTick(again);
 }
 
-/* Figures three wide and five tall, each cell two characters square. */
-static char s_shown[10][41];
-static void BigNumber(const char *text, int row)
+/* What a button does, once the finger is lifted from it. */
+static void PanelAct(int id)
 {
-    static const unsigned char kRows[11][5] = {
-        {7, 5, 5, 5, 7}, {2, 6, 2, 2, 7}, {7, 1, 7, 4, 7}, {7, 1, 7, 1, 7}, {5, 5, 7, 1, 1},
-        {7, 4, 7, 1, 7}, {7, 4, 7, 5, 7}, {7, 1, 1, 1, 1}, {7, 5, 7, 5, 7}, {7, 5, 7, 1, 7},
-        {0, 0, 0, 0, 2}, /* the point */
-    };
-    for (int y = 0; y < 10; y++) {
-        char line[41];
-        int  n = 0;
-        for (const char *c = text; *c != 0 && n + 8 < 40; c++) {
-            const int glyph = *c == '.' ? 10 : *c - '0';
-            for (int x = 0; x < 3; x++) {
-                if (glyph == 10 && x != 1) continue;
-                const char fill = (kRows[glyph][y / 2] >> (2 - x)) & 1 ? (char)0xDB : ' ';
-                line[n++] = fill;
-                line[n++] = fill;
-            }
-            line[n++] = ' ';
-            line[n++] = ' ';
-        }
-        while (n < 40) line[n++] = ' ';
-        line[n] = 0;
-        /* Only what changed: drawing text costs the game's own processor time. */
-        int first = 0, last = 38;
-        while (first <= last && line[first] == s_shown[y][first]) first++;
-        while (last >= first && line[last] == s_shown[y][last]) last--;
-        if (first <= last) printf("\x1b[%d;%dH%.*s", row + y, first + 1, last - first + 1, line + first);
-        memcpy(s_shown[y], line, sizeof s_shown[y]);
+    if (id >= kTabMap && id <= kTabGame) {
+        s_page = id - kTabMap;
+        if (s_page != kPageCamera) s_freeze = false;
+        return;
+    }
+    if (id >= kView0 && id <= kView2) {
+        if (s_view == id - kView0) return;
+        s_view = id - kView0;
+        PortViewSet(s_view);
+        SaveCamera();
+        VitaLog("camera view %d", s_view);
+        return;
+    }
+    if (id >= kWide0 && id <= kWide2) {
+        s_wide = id == kWide0 ? 2 : id == kWide1 ? 1 : 0;
+        GfxSetWide(WideNow());
+        if (!s_demo.on) SavePanel();
+        VitaLog("wide picture %s", s_wide == 2 ? "auto" : s_wide ? "on" : "off");
+        return;
+    }
+    if (id >= kSharp0 && id <= kSharp2) {
+        if (!GfxCanSharp()) return;
+        s_sharp = id - kSharp0;
+        GfxSetSharp(s_sharp);
+        if (!s_demo.on) SavePanel();
+        VitaLog("textures %d", s_sharp);
+        return;
+    }
+    if (id == kShadow0 || id == kShadow1) {
+        s_shadows = id == kShadow1;
+        PortShadowsSet(s_shadows);
+        if (!s_demo.on) SavePanel();
+        VitaLog("shadows %s", s_shadows ? "on" : "off");
+        return;
+    }
+    if (id >= kBright1 && id <= kBright4) {
+        s_bright = id - kBright1 + 1;
+        char text[8];
+        snprintf(text, sizeof text, "%d", s_bright);
+        if (!s_demo.on) OneWord(BRIGHT_FILE, text);
+        VitaLog("brightness %d of 4", s_bright);
+        return;
+    }
+    switch (id) {
+    case kTurn: s_view_behind = true; break;
+    case kReset: s_zoom = 1.0f; s_height = 0.0f; s_view_behind = s_view == 0; SaveCamera(); break;
+    case kFreeze:
+        if (const char *why = PortFreezeBlocked()) PageNote(why);
+        else s_freeze = true;
+        break;
+    case kGoOn: s_freeze = false; break;
+    case kPhoto: s_photo_asked = true; break;
+    case kOver: s_freeze_again = true; s_zoom = 1.0f; s_height = 0.0f; break;
+    case kAim0: case kAim1:
+        MioPan_InputSetGyroLook(id == kAim1);
+        OneWord(AIM_FILE, id == kAim1 ? "on" : "off");
+        VitaLog("motion aiming %s", id == kAim1 ? "on" : "off");
+        break;
+    case kVoice0: case kVoice1:
+        if (!MioPan_UndubAvailable()) { PageNote("That needs your Japanese disc."); break; }
+        MioPan_UndubSetEnabled(id == kVoice1);
+        OneWord(VOICES_FILE, id == kVoice1 ? "japanese" : "english");
+        PageNote("From the next line spoken");
+        VitaLog("voices: %s, from the next line spoken", id == kVoice1 ? "Japanese" : "English");
+        break;
+    case kSave: s_save_asked = true; break;
+    case kControls: s_page = kPageControls; break;
+    case kBack: s_page = kPageGame; break;
+    case kReport: port_report = 1; PageNote("Looking..."); break;
+    case kDemo: DemoStart(); break;
+    case kTitle_:
+        if (const char *why = PortTitleBlocked()) PageNote(why);
+        else s_ask = 1;
+        break;
+    case kQuit: s_ask = 2; break;
+    case kNo: s_ask = 0; break;
+    case kYes:
+        if (s_ask == 2) { s_quit_asked = true; PageNote("Closing..."); }
+        else { s_title_asked = true; s_title_until = osGetTime() + 10000; PageNote("Going to the title..."); }
+        s_ask = 0;
+        break;
+    default: break;
     }
 }
 
-/* Once a step, drawn or not: every second the two numbers are worked out anew. */
+/* The finger, the player's or the demo's.  Once a tick. */
+static float s_drag_dx, s_drag_dy; /* the Camera Obscura's aim */
+static void TouchPanel(void)
+{
+    static bool was, aiming;
+    static int  held;           /* what it came down on */
+    static u64  since;
+    static int  last_x, last_y;
+    touchPosition at = {};
+    bool now = s_panel_up && (hidKeysHeld() & KEY_TOUCH) != 0;
+    if (now) hidTouchRead(&at);
+    if (s_demo.on) { now = s_demo.down; at.px = (u16)s_demo.x; at.py = (u16)s_demo.y; }
+    const int x = at.px, y = at.py;
+    PanelView v;
+    PanelFill(&v);
+    if (now && !was) {
+        held = PanelHit(v, x, y);
+        /* The whole screen aims a raised camera; only the camera page's Freeze can be pressed. */
+        aiming = PortFinderUp() && !s_frozen && held != kFreeze;
+        if (aiming) held = kNothing;
+        since = osGetTime();
+        s_pressed = held;
+    } else if (now && aiming) {
+        const float k = 1456.0f / 320.0f; /* across the screen as across the Vita's picture */
+        s_drag_dx += (x - last_x) * k;
+        s_drag_dy += (y - last_y) * k;
+    } else if (now && held == kPad) {
+        s_view_dx += x - last_x;
+        s_view_dy += y - last_y;
+    } else if (now && held != kNothing && held != kZoom && held != kHeight) {
+        s_pressed = PanelHit(v, x, y) == held ? held : (int)kNothing;
+        if (held == kReport && s_pressed == held && since != 0 && osGetTime() - since > 1000) {
+            since = 0;
+            GfxSavePicture(); /* everything, game textures too: for the owner only */
+            PageNote("Saving all of the picture, wait...");
+        }
+    }
+    if (now && held == kZoom) ZoomTo((x - 24) / 272.0f);
+    if (now && held == kHeight) HeightTo(1.0f - (y - 114) / 78.0f);
+    if (!now && was) {
+        const int id = s_pressed;
+        s_pressed = kNothing;
+        if (held == kZoom || held == kHeight || held == kPad) { if (!s_demo.on) SaveCamera(); }
+        else if (id != kNothing && id == held && since != 0) PanelAct(id);
+        held = kNothing;
+        aiming = false;
+    }
+    if (!PortFinderUp()) s_drag_dx = s_drag_dy = 0;
+    last_x = x; last_y = y;
+    was = now;
+    if (port_report < 0) { /* it is written: its number */
+        char note[60];
+        snprintf(note, sizeof note, "Saved: report_%03d.txt", -port_report);
+        PageNote(port_report == -999 ? "Not saved: is the card full?" : note);
+        port_report = 0;
+    }
+    /* Two files when a whole picture is asked for: as it is, then with nothing left out as
+     * off the screen, to tell a shape skipped by mistake from one drawn wrong. */
+    static int first, wait;
+    if (wait > 0 && --wait == 0) GfxSavePicture();
+    if (const int saved = GfxSavedPicture()) {
+        if (saved > 0 && first == 0) { first = saved; port_draw_all = 1; wait = 6; }
+        else {
+            char note[60];
+            snprintf(note, sizeof note, saved > 0 ? "Saved: picture%d.bin and picture%d.bin" : "Not saved: is the card full?", first, saved);
+            PageNote(note);
+            first = port_draw_all = 0;
+        }
+    }
+    PanelRefresh();
+}
+
+/* Once a step, drawn or not: every second the numbers are worked out anew. */
 void PortMeterTick(bool drawn)
 {
     static u64 from;
@@ -692,68 +845,10 @@ void PortMeterTick(bool drawn)
     pictures += drawn;
     if (drawn) chip += GfxLastChipMs();
     const double secs = (double)(now - from) / SYSCLOCK_ARM11;
-    if (secs < 1.0 && !(s_panel_soon && secs > 0.1)) return;
-    s_panel_soon = false;
-    char number[16];
-    snprintf(number, sizeof number, "%.1f", pictures / secs);
-    const int speed = (int)(s_fields * 100.0 / (60.0 * secs) + 0.5);
-    RecursiveLock_Lock(&s_lock);
-    if (s_map_up) {
-        printf("\x1b[29;1H%s a second   chip %d ms   \x1b[30;1H%-40.40s", number,
-               pictures ? (int)(chip / pictures + 0.5f) : 0, "");
-        printf("\x1b[30;1H%s", s_save_note_left > 0 ? s_save_note : "Tap for settings  >>CAMERA<<");
-        if (s_save_note_left > 0) s_save_note_left--;
-        else printf("\x1b[30;30H>>SAVE<<");
-        gfxFlushBuffers();
-        RecursiveLock_Unlock(&s_lock);
-        goto counted;
-    }
-    if (s_camera_page) {
-        s_panel_up = true;
-        DrawCameraPage(number);
-        gfxFlushBuffers();
-        RecursiveLock_Unlock(&s_lock);
-        goto counted;
-    }
-    if (!s_panel_up) { memset(s_shown, 0, sizeof s_shown); consoleClear(); s_panel_up = true; printf("\x1b[17;1H"); PrintControls(); }
-    printf("\x1b[1;1H%s\x1b[2;1HPICTURES A SECOND (PS2 game: 30)",
-           s_map_there ? ">>TAP HERE: FLOOR MAP<<" : "                       ");
-    printf("\x1b[1;30H>>SAVE<<");
-    BigNumber(number, 4);
-    DrawLeaveButtons();
-    printf("\x1b[15;1HGame speed: %3d%% of normal   ", speed > 100 ? 100 : speed);
-    printf("\x1b[16;1H>>TAP: WIDE %s<<  >>TAP: SHARP %s<< ", s_wide == 2 ? "AUTO" : s_wide ? "ON  " : "OFF ",
-           !GfxCanSharp() ? "-- " : s_sharp == 2 ? "MAX" : s_sharp ? "ON " : "OFF");
-    printf("\x1b[28;1HChip %3d ms   Sound %s", pictures ? (int)(chip / pictures + 0.5f) : 0,
-           PortSoundState() ? "ON " : "off: no dspfirm.cdc");
-    static char note[40];
-    /* Two files: the picture as it is, then with nothing left out as off the
-     * screen, to tell a shape skipped by mistake from one drawn wrong. */
-    static int first, wait;
-    if (wait > 0 && --wait == 0) GfxSavePicture();
-    if (const int saved = GfxSavedPicture()) {
-        const bool more = saved > 0 && first == 0;
-        if (more) {
-            first = saved;
-            port_draw_all = 1;
-            wait = 3;
-        } else {
-            if (saved > 0) snprintf(note, sizeof note, "Saved: picture%d.bin and picture%d.bin", first, saved);
-            s_note = saved > 0 ? note : "Not saved: is the card full?";
-            first = port_draw_all = 0;
-        }
-    }
-    if (s_save_note_left > 0) {
-        s_save_note_left--;
-        printf("\x1b[29;1H%-39.39s", s_save_note);
-    } else if (s_note != nullptr) printf("\x1b[29;1H%-39.39s", s_note);
-    else printf("\x1b[29;1HBrightness %d of 4 %-20s", s_bright, "");
-    printf("\x1b[30;1H>>MOTION AIM: %s<<", MioPan_InputGetGyroLook() ? "ON " : "OFF");
-    if (MioPan_UndubAvailable())
-        printf(" >>VOICES: %s<<", MioPan_UndubGetEnabled() ? "JAPANESE" : "ENGLISH ");
-    gfxFlushBuffers(); gfxScreenSwapBuffers(GFX_BOTTOM, false);
-    RecursiveLock_Unlock(&s_lock);
-counted:
+    if (secs < 1.0) return;
+    s_rate = (float)(pictures / secs);
+    s_chip_now = pictures ? (int)(chip / pictures + 0.5f) : 0;
+    s_panel_up = true;
     static unsigned ticks;
     if (++ticks % 10 == 0) {
         unsigned n[3];
@@ -886,11 +981,54 @@ static u32 RawButtons(void)
     return hidSharedMem[10 + (id > 7 ? 7 : id) * 4];
 }
 
+/* ---- the watchdog ------------------------------------------------------------
+ * The tap thread runs whatever happens to the game.  No step for ten seconds: it
+ * writes where everything stood to stuck.txt, and from then on START+SELECT, held,
+ * leaves at once, since the game can no longer answer them itself. */
+extern "C" { const char *volatile port_where = "starting"; void MioPan_LogFlush(void); }
+extern "C" unsigned int port_step;
+static void WatchStep(u32 buttons)
+{
+    static unsigned step;
+    static u64      last, still; /* ms; a gap in this thread's own time is sleep mode or HOME, not a freeze */
+    static bool     told;
+    static int      held;
+    const u64 now = osGetTime();
+    const unsigned at = __atomic_load_n(&port_step, __ATOMIC_RELAXED);
+    const u64 gap = now - last;
+    last = now;
+    if (at != step) { step = at; still = 0; told = false; held = 0; return; }
+    if (gap < 200) still += gap;
+    if (still < 10000 || at < 100) return;
+    if (!told) {
+        told = true;
+        u32 left = 0;
+        const u32 running = DrawCoreRunning(&left);
+        const u64 chip = __atomic_load_n(&g_chip_since, __ATOMIC_RELAXED);
+        FILE *f = fopen(DATA_DIR "stuck.txt", "w");
+        if (f) {
+            fprintf(f, "test 47: no step for ten seconds (this can also be slow loading)\n");
+            fprintf(f, "step %u, the game was at: %s\n", at, port_where);
+            fprintf(f, "drawing core: call %08lx, %lu words waiting\n", (unsigned long)running, (unsigned long)left);
+            fprintf(f, "graphics chip: %s", chip ? "being waited for, " : "not being waited for\n");
+            if (chip) fprintf(f, "%lu ms\n", (unsigned long)((svcGetSystemTick() - chip) / (SYSCLOCK_ARM11 / 1000)));
+            fclose(f);
+        }
+        MioPan_LogFlush();
+    }
+    const u32 combo = KEY_START | KEY_SELECT;
+    held = (buttons & combo) == combo ? held + 1 : 0;
+    if (held > 60) { /* half a second */
+        if (!envIsHomebrew()) { if (__system_retAddr) __system_retAddr(); svcExitProcess(); }
+        _Exit(1);
+    }
+}
 static void TapWatch(void *)
 {
     u32 before = RawButtons();
     while (!s_tap_stop) {
         const u32 now = RawButtons();
+        WatchStep(now);
         __atomic_fetch_or(&s_taps, now & ~before, __ATOMIC_RELAXED);
         before = now;
         svcSleepThread(8000000);
@@ -901,7 +1039,7 @@ static void TapWatchStart(void)
 {
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    s_tap_thread = threadCreate(TapWatch, NULL, 4096, prio - 1, -2, false);
+    s_tap_thread = threadCreate(TapWatch, NULL, 16 * 1024, prio - 1, -2, false);
     if (!s_tap_thread) VitaLog("tap watcher not started");
 }
 
@@ -930,7 +1068,7 @@ extern "C" int __wrap_MioPan_InputButtonHeld(int i)
 extern "C" unsigned char PortStickValue(int i)
 {
     circlePosition c;
-    if (i < 2) hidCircleRead(&c); else hidCstickRead(&c);
+    if (i < 2) CircleRead(&c); else hidCstickRead(&c);
     if (c.dx * c.dx + c.dy * c.dy < 20 * 20) return 127;
     static u8 said[2];
     if (said[i / 2] == 0) { /* once each, for the log */
@@ -962,7 +1100,6 @@ extern "C" void PortStop(const char *why) { Fatal(why); }
 /* How much the game scene is brightened: level 1 is as drawn.  The 3DS screen
  * loses the PS2's darkest shades, so the top level is the default. */
 static const float kBright[4] = {1.0f, 1.25f, 2.0f, 3.0f};
-#define BRIGHT_FILE DATA_DIR "brightness.txt"
 
 static void LoadBrightness(void)
 {
@@ -994,15 +1131,11 @@ static void ChooseSound(void)
                          : "none, sdmc:/3ds/dspfirm.cdc is missing (the DSP1 app makes it)");
 }
 
-/* A tap on the big number turns blending on and off (held a second); below it, the right half
- * of the bottom screen is brighter, the left darker. */
 struct VitaMotionSample { uint64_t ns; float w[3]; }; /* as in vita_port.h */
 /* ---- aiming the Camera Obscura by turning the console, or with a finger ---- */
 
 extern "C" int PortFinderUp(void); /* miopan_input.cpp */
-#define AIM_FILE DATA_DIR "motion_aim.txt"
 
-static float s_drag_dx, s_drag_dy;
 
 void VitaTouchDragTake(float *dx, float *dy)
 {
@@ -1055,129 +1188,6 @@ int VitaMotionRead(VitaMotionSample *out, int max)
     return n;
 }
 
-static void TouchBrightness(void)
-{
-    static bool was;
-    static u64  since; /* a finger resting on the number; 0 when not */
-    static touchPosition drag;
-    const bool now = (hidKeysHeld() & KEY_TOUCH) != 0;
-    if (PortFinderUp() && !s_frozen) {
-        /* The whole touch screen aims; only the camera page's FREEZE can be pressed. */
-        touchPosition at;
-        hidTouchRead(&at);
-        if (now && !was && s_camera_page && at.px >= 156 && at.px < 240 && at.py >= 118 && at.py < 164) {
-            TouchCameraPage(at, true);
-            since = 1; /* this finger does not aim */
-            was = now;
-            return;
-        }
-        if (now && since == 1) { was = now; return; }
-        if (now && was && since == 0) {
-            const float k = 1456.0f / 320.0f; /* across the screen as across the Vita's picture */
-            s_drag_dx += ((int)at.px - (int)drag.px) * k;
-            s_drag_dy += ((int)at.py - (int)drag.py) * k;
-        }
-        drag = at;
-        since = 0;
-        was = now;
-        return;
-    }
-    s_drag_dx = s_drag_dy = 0;
-    if (s_camera_page) {
-        static bool held;
-        if (now) {
-            touchPosition at;
-            hidTouchRead(&at);
-            TouchCameraPage(at, !was);
-        } else if (held) SaveCamera(); /* the finger is lifted */
-        held = now;
-        since = 0;
-        was = now;
-        return;
-    }
-    if (!now) {
-        since = 0;
-    } else if (since != 0 && osGetTime() - since > 1000) {
-        since = 0;
-        GfxSavePicture();
-        s_note = "Saving the picture, wait...";
-    }
-    if (now && !was) {
-        touchPosition at;
-        hidTouchRead(&at);
-        if (at.px >= 220 && (s_map_up ? at.py >= 216 : at.py < 20)) {
-            s_save_asked = true;
-            was = now;
-            return;
-        }
-        if (s_map_up && at.py >= 216 && at.px >= 132) {
-            OpenCameraPage();
-            was = now;
-            return;
-        }
-        if (s_map_up || (at.py < 24 && s_map_there)) {
-            s_map_wanted = !s_map_wanted;
-            VitaLog("bottom screen: %s", s_map_wanted ? "map" : "settings");
-            was = now;
-            return;
-        }
-        if (at.py >= 205 && at.px >= 156 && MioPan_UndubAvailable()) {
-            const int japanese = !MioPan_UndubGetEnabled();
-            MioPan_UndubSetEnabled(japanese);
-            FILE *f = fopen(VOICES_FILE, "w");
-            if (f) { fprintf(f, "%s\n", japanese ? "japanese" : "english"); fclose(f); }
-            VitaLog("voices: %s, from the next line spoken", japanese ? "Japanese" : "English");
-            was = now;
-            return;
-        }
-        if (at.py >= 205) {
-            const int aim = !MioPan_InputGetGyroLook();
-            MioPan_InputSetGyroLook(aim);
-            FILE *f = fopen(AIM_FILE, "w");
-            if (f) { fprintf(f, "%s\n", aim ? "on" : "off"); fclose(f); }
-            VitaLog("motion aiming %s", aim ? "on" : "off");
-            was = now;
-            return;
-        }
-        if (at.py >= 112 && at.py < 136 && at.px >= 160) {
-            if (GfxCanSharp()) {
-                s_sharp = (s_sharp + 1) % 3;
-                GfxSetSharp(s_sharp);
-                VitaLog("sharp textures %s", s_sharp == 2 ? "max" : s_sharp ? "on" : "off");
-            }
-            was = now;
-            return;
-        }
-        if (at.py >= 112 && at.py < 136) {
-            s_wide = s_wide == 2 ? 1 : s_wide == 1 ? 0 : 2; /* auto, on, off */
-            GfxSetWide(WideNow());
-            VitaLog("wide picture %s", s_wide == 2 ? "auto" : s_wide ? "on" : "off");
-            was = now;
-            return;
-        }
-        if (at.px >= 244 && at.py >= 24 && at.py < 112) {
-            if (at.py < 52) OpenCameraPage();
-            else LeaveTap(at.py < 84 ? 1 : 2);
-            was = now;
-            return;
-        }
-        if (at.py < 112) {
-            since = osGetTime(); /* a second's hold, so no stray tap does it */
-            was = now;
-            return;
-        }
-        const int level = s_bright + (at.px >= 160 ? 1 : -1);
-        if (level >= 1 && level <= 4) {
-            s_bright = level;
-            s_note = nullptr;
-            FILE *f = fopen(BRIGHT_FILE, "w");
-            if (f) { fprintf(f, "%d\n", level); fclose(f); }
-        }
-        VitaLog("brightness %d of 4", s_bright);
-    }
-    was = now;
-}
-
 /* graphics/effect/effect_scr.c, once the scene is drawn and before the HUD */
 /* Lights and flames are laid over the scene before it is brightened: they are
  * drawn that much weaker, or every flame would be a white blot. */
@@ -1192,7 +1202,7 @@ extern "C" float PortPhotoScale(void)
 /* Light on what no lamp reaches, of 128 for a texture as it is (renderer_3ds.cpp). */
 extern "C" float PortFillLight(void)
 {
-    static const float fill[4] = {0.0f, 0.0f, 4.0f, 7.0f};
+    static const float fill[4] = {3.0f, 3.5f, 4.0f, 7.0f};
     return fill[s_bright - 1];
 }
 extern "C" void PortBrightenScene(void) { GfxBrighten(kBright[s_bright - 1]); }
@@ -1259,7 +1269,7 @@ void MioPan_LogInit(void)
     std::set_terminate(Terminate);
     bool n3ds = false; APT_CheckNew3DS(&n3ds);
     osSetSpeedupEnable(true);
-    VitaLog("Fatal Frame II 3DS, test 40 (photo view)");
+    VitaLog("Fatal Frame II 3DS, test 47 (shadows as dark as on the PS2)");
     VitaLog("built %s %s, %s", __DATE__, __TIME__, n3ds ? "New 3DS" : "OLD 3DS");
     VitaLog("log: %s", s_log ? "sdmc:/fatalframe2/log.txt" : "FAILED TO OPEN");
     VitaLogMemory("boot");
@@ -1280,8 +1290,7 @@ void MioPan_LogInit(void)
     GfxSetWide(WideNow());
     LoadBrightness();
     VitaLog("brightness %d of 4", s_bright);
-    printf("\n");
-    PrintControls();
+    LoadPanel();
     gfxFlushBuffers(); gfxScreenSwapBuffers(GFX_BOTTOM, false);
     TapWatchStart();
 }
@@ -1364,11 +1373,7 @@ extern "C" void PortJumpTick(void) /* inside the frame, or a left scene keeps it
         s_save_asked = false;
         const char *why = PortSaveHere();
         VitaLog("save button: %s", why ? why : "menu opens");
-        if (why) {
-            s_save_note = why;
-            s_save_note_left = 4;
-            s_panel_soon = true;
-        }
+        if (why) PageNote(why);
     }
     static int  state, what, id, wait;
     if (state == 0) {
@@ -1439,14 +1444,22 @@ int MioPan_RmlGameFilesTick(void)
     /* Runs once a tick: answer HOME and sleep, and let START+SELECT quit. */
     bool quit = !aptMainLoop();
     hidScanInput();
-    TouchBrightness();
+    port_where = "the menu";
+    DemoTick();
+    TouchPanel();
     SliderZoom();
+    port_where = "saving a photo";
     FreezeKeys();
+    port_where = "the game's own step";
+    /* The Camera Obscura: the circle pad walks, the C-stick aims.  The game has it the other way
+     * round.  Each step too, for the same reason. */
+    MioPan_InputSetFinderAimStick(2 /* MIOPAN_FINDER_AIM_RIGHT */);
     PortViewSet(s_view); /* each step: the settings file is read after camera.txt, and has its own */
     const u32 combo = KEY_START | KEY_SELECT;
     if (s_quit_asked) quit = true;
     if (quit || (hidKeysHeld() & combo) == combo) {
         VitaLog("closed by the player");
+        if (!s_shadows_tried) remove(TRY_FILE); /* left in good order: no verdict yet */
         PortMovieStop();
         MapStop();
         TapWatchStop();

@@ -1,7 +1,7 @@
 #!/bin/bash
 # make_shaders.sh picasso: assembles shaders/*.v.pica into the headers the game is built with
 cd "$(dirname "$0")" || exit 1
-for n in quad mesh mesh_lit; do
+for n in quad mesh mesh_lit shadow; do
     "$1" -o /tmp/$n.$$.shbin shaders/$n.v.pica || exit 1
     python3 -I - $n /tmp/$n.$$.shbin shaders/$n.v.pica <<'P' || exit 1
 import collections, re, sys
@@ -17,7 +17,8 @@ if twice:
 d = open(b, 'rb').read()
 text = (f'/* shaders/{n}.v.pica, assembled with picasso (make_shaders.sh). */\n'
         f'alignas(4) static const unsigned char {n}_shbin[{len(d)}] = {{' + ','.join(map(str, d)) + '};\n')
-if open(f'{n}_shbin.h').read() != text:
+import os
+if not os.path.exists(f"{n}_shbin.h") or open(f"{n}_shbin.h").read() != text:
     open(f'{n}_shbin.h', 'w').write(text); print('assembled', n)
 P
     rm -f /tmp/$n.$$.shbin

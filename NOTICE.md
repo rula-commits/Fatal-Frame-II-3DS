@@ -11,6 +11,8 @@ holds the changes to its files, and `port/` holds the new ones. The whole is und
 | `port/crt0_3ds.s`, `port/3ds_hi.ld` | devkitarm-crtls, altered | MPL-2.0, https://mozilla.org/MPL/2.0/ |
 | `newlib/`, `inc/` | newlib and libsysbase (devkitPro), partly altered | their own, stated in the files |
 | `gen/` | libctru's console font | zlib |
+| shadows in `port/gfx_3ds.cpp`, `port/shaders/shadow.v.pica` | written after CitroGX's method (EstebanPdN), its book and source | MIT (`licenses/CitroGX.txt`) |
+| `port/fonts/`, `port/panel_font.h` | IM Fell English SC (Igino Marini), Alegreya (Juan Pablo del Peral) | SIL OFL 1.1 (`licenses/OFL-*.txt`) |
 | `cia/` | parts follow OpenSK-New3DS | MIT (`licenses/OpenSK-New3DS.txt`) |
 
 Built into the released programs: libctru (zlib), citro3d (zlib), SDL 3 (zlib), cglm (MIT), newlib (BSD-style),

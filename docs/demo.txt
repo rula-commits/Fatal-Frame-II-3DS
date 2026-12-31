@@ -1,0 +1,90 @@
+# The show for the video, about 105 seconds.  Put this file in the fatalframe2 folder.
+# Stand in a lit, open room with floor around you, tap Game, then Play Demo.
+# Any button stops it.  The commands are explained in port/demo_3ds.inc.
+wait 1
+say Recording begins in 3
+wait 1
+say Recording begins in 2
+wait 1
+say Recording begins in 1
+wait 1
+say
+tap map
+wait 1
+say Fatal Frame II on New Nintendo 3DS
+wait 4
+say The floor map follows Mio
+stick 0 1 1.2
+wait 1.5
+stick 0 -1 1.2
+wait 1
+say
+tap camera
+wait 1
+say Choose your own view
+tap behind
+wait 2.5
+look 70 0 2.5
+wait 0.5
+look -70 0 2.5
+wait 0.5
+say Camera height
+height 0.39 0.7 2
+wait 1
+say New: shadows
+tap options
+wait 1
+tap shadows-off
+wait 3.5
+tap shadows-on
+wait 3.5
+tap shadows-off
+wait 2.5
+tap shadows-on
+wait 2.5
+say Twice as sharp from side to side
+tap picture-400
+wait 3
+tap picture-800
+wait 3
+say Sharper textures
+tap textures-soft
+wait 2.5
+tap textures-finest
+wait 2.5
+say
+tap camera
+wait 1
+height 0.7 0.39 1.5
+say Zoom
+zoom 0.21 0.7 2.5
+wait 1
+zoom 0.7 0.21 2
+say Through her eyes
+tap eyes
+wait 3
+look 60 10 2.5
+say
+tap original
+wait 1.5
+say Freeze the game for a photo
+tap freeze
+wait 1.5
+stick 0 0.3 1.2
+look 24 0 2
+look -24 0 2
+wait 1
+say Save it to the SD card
+tap photo
+wait 4
+tap go-on
+wait 1
+say
+tap game
+wait 2
+tap controls
+wait 3
+tap back
+wait 1
+say An unofficial port. Bring your own disc.
+wait 5

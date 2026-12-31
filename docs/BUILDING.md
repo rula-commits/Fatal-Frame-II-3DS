@@ -14,6 +14,9 @@ The compiler is arm-none-eabi-gcc 13.2.1. Other versions have not been tried.
 - To save changes made in `game/`: `git -C game add -N . && git -C game diff > patches/ff2vita-3ds.patch`
 - The program code must stay under 3 MB, so menus and SDL are compiled for size.
 - Shaders are in `port/shaders/`, and their assembled form in `port/*_shbin.h` (made with picasso d522455). After changing one, run `bash port/make_shaders.sh /path/to/picasso`: the build does not do it by itself.
+- The menu's letters are in `port/panel_font.h`; `python3 port/make_font.py` makes them again from `port/fonts/`.
+- `tools/panel_test/test.cpp` draws every page of the menu on a PC: `g++ -funsigned-char port/panel_3ds.cpp tools/panel_test/test.cpp -o obj/panel_test && obj/panel_test obj`.
+- `tools/pica_test/run.sh /path/to/CitroGX` runs the real drawing code on a PC, on CitroGX's software PICA200, with made-up shapes. It checks the shadows at 400 and 800 columns and the chip's cache rules. Needs `gcc-multilib g++-multilib`.
 - `PACKV=-DPACK_VERIFY bash build.sh` makes a build that checks every moving shape and writes the result to `log.txt`.
 
 [HISTORY.md](HISTORY.md) says what each test version changed. `tools/sim/` holds the author's helpers for the Azahar

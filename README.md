@@ -3,13 +3,15 @@
 A native port of the PlayStation 2 game *Fatal Frame II: Crimson Butterfly* to the New Nintendo 3DS.
 It is a fan project, made for use with your own disc. **No game data is included, and none will be provided.**
 
-**Status: early test version.** The opening forest, the way into the village, and the first house have been
-played on a real console. Nobody has finished the game on it yet. Expect glitches and crashes, and save often.
+**Status: early test version.** The game has been played on a real console from the start into chapter 2, with a
+ghost fight. Nobody has finished it on a console yet. Expect glitches and crashes, and save often.
+The newest build, test 47, has run in an emulator but not on a console yet.
 
 ## What works
-- The game on the top screen, and the floor map or the settings on the bottom screen
+- The game on the top screen, and a drawn menu with the floor map on the bottom screen
+- Shadows of Mio and Mayu (new)
 - Sound, music, English voices, and the movies
-- Saving and loading, at the lanterns or anywhere with SAVE on the bottom screen
+- Saving and loading, at the lanterns or anywhere with Save the Game on the bottom screen
 - Optional Japanese voices with English subtitles, from your own Japanese disc
 - Aiming the Camera Obscura by turning the console or dragging on the touch screen
 
@@ -27,35 +29,41 @@ played on a real console. Nobody has finished the game on it yet. Expect glitche
 There is no Homebrew Launcher version (`.3dsx`): it gets too little memory. Please use the `.cia`.
 
 For Japanese voices, put `IMG_BD.BIN` and `SLPS_253.03` from your own Japanese disc in `fatalframe2/japan/`,
-then tap VOICES on the bottom screen. This needs another 2.5 GB or so.
+then choose Voices under Options on the bottom screen. This needs another 2.5 GB or so.
 
 ## Controls
 | Button | Action |
 | --- | --- |
-| Circle Pad or D-Pad | Walk |
+| Circle Pad | Walk, also with the Camera Obscura raised |
+| D-Pad | Walk; aim with the Camera Obscura raised |
+| C-Stick, tilting the console, dragging on the touch screen | Aim the Camera Obscura |
 | Y (hold) | Run |
 | B | Confirm, take a photo |
 | A | Raise or lower the camera |
 | X | Menu, close the map |
 | SELECT, START | Map, pause |
-| Touch: CAMERA | Camera page: the original angles, behind Mio, or through her eyes; all three with zoom (also on the 3D slider), height, and dragging to look around |
-| Camera page: FREEZE | Photo view: the game stops and the camera moves freely. Circle pad moves, C-stick or a drag looks, L and R go down and up, A saves the picture to `fatalframe2/photos`, B goes on. Works with the Camera Obscura raised |
-| Touch: TITLE, QUIT | On the settings page. Tap twice: unsaved progress is lost |
-| L, R, ZL, ZR, C-Stick | As on the PS2 |
+| Touch: Map | The floor map, where the game has one |
+| Touch: Camera | The original angles, behind Mio, or through her eyes; all three with zoom (also on the 3D slider), height, and dragging to look around |
+| Camera, Freeze | Photo view: the game stops and the camera moves freely. Circle pad moves, C-stick or a drag looks, L and R go down and up, A saves the picture to `fatalframe2/photos`, B goes on. Works with the Camera Obscura raised |
+| Touch: Options | Picture width, textures, shadows, brightness, tilting to aim, voices |
+| Touch: Game | Save, controls, report a glitch, title screen, quit |
+| L, R, ZL, ZR | As on the PS2 |
 | START + SELECT | Quit |
 
-The bottom screen has switches for the picture width, texture sharpness, brightness, motion aiming, and voices.
-WIDE on AUTO shows 800 columns where the console can keep up, and 400 where that makes the game smoother.
+Picture on Auto shows 800 columns where the console can keep up, and 400 where that makes the game smoother.
 
 ## Known problems
-- Most of the game after the first house has not been tested on a console, including photos and ghost fights.
-- The picture rate moves between 10 and 30 a second, depending on the place and the console's load. The game itself runs at its normal speed.
-- Characters' cast shadows are not drawn.
+- Chapter 3 and later have not been played on a console.
+- In some rooms a black rectangle stands where a door should be. The cause is not known; it was not seen again in test 43.
+- The picture rate moves between 10 and 30 a second. In the test 44 log, large outdoor places ran at 15. The game itself runs at its normal speed.
+- Furniture casts no shadows. If the game stops while the first shadows are drawn, the next start leaves them off.
+- Test 41 stopped once while a ghost had hold of the player. A likely cause is fixed, but not proven. If the picture stops for more than ten seconds, hold START+SELECT to leave, and send `stuck.txt` and `log.txt` from the `fatalframe2` folder.
 - Rooms were made for fixed angles: from any other place some walls or ceilings can be missing or black.
 - Only the US version's data is supported. European discs have not been tried.
 
 ## Reporting a problem
 Send `fatalframe2/log.txt` (or `log_previous.txt`, if you have started the game again since) from the SD card, a photo of the screen, and what you did just before.
+For something wrong on the screen, stand in front of it, tap Game, then Report a Glitch, and send `report_001.txt` too. It holds no game data.
 **Never attach game files.** That includes the `picture1.bin` files the game can save, which hold game textures. Requests for them will be deleted.
 
 ## Build it yourself
@@ -66,6 +74,8 @@ See [docs/BUILDING.md](docs/BUILDING.md). In short, on Ubuntu 24.04: `bash fetch
 - [MioPan](https://github.com/Mikompilation/MioPan) by the Mikompilation team, the decompilation under both
 - [MikuPan-PSVita](https://github.com/Anezium/MikuPan-PSVita) by Anezium, used by FF2Vita
 - [fatalframe-3ds](https://github.com/kairi99/fatalframe-3ds) by kairi99, the port of the first game, for the two-screen idea and the drawing on a second core
+- [CitroGX](https://github.com/EstebanPdN/CitroGX) by EstebanPdN, for the way shadows are drawn, and the software PICA200 used to test them
+- The menu's letters: IM Fell English SC by Igino Marini, and Alegreya by Juan Pablo del Peral
 - [OpenSK-New3DS](https://github.com/ponuno/OpenSK-New3DS) by ponuno, for the `.cia` packing
 - libctru, citro3d, and picasso by devkitPro and fincs; SDL 3; cglm; FFmpeg
 

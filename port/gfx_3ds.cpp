@@ -6,9 +6,11 @@
 #include <3ds.h>
 #include <citro3d.h>
 #include <stddef.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <map>
 #include <vector>
 #include <stdio.h>
@@ -16,10 +18,15 @@
 #include "mesh_lit_shbin.h"
 #include "mesh_shbin.h"
 #include "quad_shbin.h"
+#include "shadow_shbin.h"
 
 extern void VitaLog(const char *fmt, ...);
 extern "C" void C3D_WaitLastFrame(void); /* renderqueue_3ds.c */
 
+unsigned long long g_chip_since; /* when the wait for the chip began, or 0: the watchdog looks */
+unsigned g_shadow_pieces, g_shadow_drawn, g_shadow_all; /* pieces; triangles drawn, and in all of those pieces */
+int      g_shadow_whole; /* the bench: every group, to compare with */
+static unsigned s_shadow_drawn, s_shadow_all; /* pieces of a room drawn again for a shadow; the log empties it */
 unsigned g_no_mist[2]; /* 3D pieces drawn with the mist off; and with it set to none */
 #ifndef PORT_CULL
 #define PORT_CULL GPU_CULL_BACK_CCW
@@ -82,7 +89,10 @@ struct Static
     int8_t                        *normals;  /* linear, 4 per vertex */
     int                            vertex_count, index_count;
     std::map<int, int>             rebased;  /* first index -> amount taken off */
+    struct Group { float mid[3], half[3]; };
+    std::map<std::pair<int, int>, std::vector<Group>> groups; /* first index, count -> boxes, for the shadows */
 };
+constexpr int kGroup = 48; /* indices: 16 triangles */
 std::map<unsigned, Static> s_static;
 /* Memory let go of since the last frame was handed over, and before that: the
  * chip may still be drawing from either until it has finished two hand-overs. */
@@ -480,10 +490,30 @@ void Flush()
     s_first = s_used;
 }
 
+void ToClip(float *m, const float *world, const float *vp);
+void SendMvp(int at, const float *m);
+void ShadowInit();
+extern bool s_shadow_mode;
+
+/* A shadow leaves nothing as it was: its program's numbers lie where the lights'
+ * and the matrices' do, and left as they are, the characters come out solid black. */
+void LeaveShadows()
+{
+    C3D_TexBind(0, nullptr);
+    Use2D();
+    s_lights_dirty = true;
+    s_last_world_unset = true;
+    s_shadow_mode = false;
+}
+
 /* Everything a 3D draw needs but its buffers. */
 void Begin3D(GfxTex *t, const float *world)
 {
     Flush();
+    if (s_shadow_mode)
+    {
+        LeaveShadows();
+    }
     if (!s_mode_3d || s_mode_lit != s_lit)
     {
         C3D_BindProgram(s_lit ? &s_lit_program : &s_mesh_program);
@@ -527,33 +557,14 @@ void Begin3D(GfxTex *t, const float *world)
     if (moved)
     {
         float m[16];
-        const float *vp = s_view_projection;
+        ToClip(m, world, s_view_projection);
         if (world != nullptr)
         {
-            for (int row = 0; row < 4; row++)
-            {
-                const float *a = world + row * 4;
-                for (int col = 0; col < 4; col++)
-                {
-                    m[row * 4 + col] = a[0] * vp[col] + a[1] * vp[4 + col] + a[2] * vp[8 + col] +
-                                       a[3] * vp[12 + col];
-                }
-            }
             memcpy(s_last.world, world, sizeof(s_last.world));
         }
-        else
-        {
-            memcpy(m, vp, sizeof(m));
-        }
         s_last.has_world = world != nullptr;
-        memcpy(s_last.view_projection, vp, sizeof(s_last.view_projection));
-        /* Turned screen (x' = y, y' = -x), 4:3 inside 5:3, and the chip's depth
-         * runs near = -w, far = 0. */
-        const float k = -320.0f / 400.0f;
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 0, m[1], m[5], m[9], m[13]);
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 1, k * m[0], k * m[4], k * m[8], k * m[12]);
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 2, -m[2], -m[6], -m[10], -m[14]);
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 3, m[3], m[7], m[11], m[15]);
+        memcpy(s_last.view_projection, s_view_projection, sizeof(s_last.view_projection));
+        SendMvp(s_mvp_loc, m);
     }
     if (s_lit && (moved || s_last_world_unset))
     {
@@ -666,6 +677,93 @@ inline uint32_t Morton(uint32_t x, uint32_t y)
 }
 } // namespace
 
+/* ---- shadows ------------------------------------------------------------
+ * The method is CitroGX's (github.com/EstebanPdN/CitroGX, chapter 25, MIT
+ * licence): the character's outline, seen from the light, in a small map in the
+ * chip's own memory; then the room's pieces it can reach once more, darkened
+ * where the map is covered.  No map of distances: one read a dot.
+ * The game itself works out the light, its camera, and the pieces. */
+namespace
+{
+constexpr int     kMap = 128;
+C3D_Tex           s_map_tex;
+C3D_RenderTarget *s_map;
+DVLB_s           *s_shadow_dvlb;
+shaderProgram_s   s_shadow_program;
+int               s_sh_mvp, s_sh_fog, s_sh_map, s_sh_edge, s_sh_sun;
+GfxVtx           *s_map_wipe; /* one triangle over all of the map */
+bool              s_casting, s_map_there, s_laying;
+bool              s_shadow_mode;
+int               s_casters;
+float             s_map_vp[16], s_sh_plane[4], s_sh_light[3], s_sh_dark;
+unsigned          s_shadow_pieces;
+
+void ShadowInit()
+{
+    s_shadow_dvlb = DVLB_ParseFile((u32 *)shadow_shbin, sizeof(shadow_shbin));
+    s_map_wipe = (GfxVtx *)linearAlloc(3 * sizeof(GfxVtx));
+    if (s_shadow_dvlb == nullptr || s_map_wipe == nullptr ||
+        !C3D_TexInitVRAM(&s_map_tex, kMap, kMap, GPU_RGBA8))
+    {
+        VitaLog("gfx: no room for shadows");
+        return;
+    }
+    s_map = C3D_RenderTargetCreateFromTex(&s_map_tex, GPU_TEXFACE_2D, 0, -1);
+    if (s_map == nullptr)
+    {
+        VitaLog("gfx: no shadow map");
+        return;
+    }
+    C3D_TexSetFilter(&s_map_tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetWrap(&s_map_tex, GPU_CLAMP_TO_BORDER, GPU_CLAMP_TO_BORDER);
+    s_map_tex.border = 0;
+    static const float at[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    for (int i = 0; i < 3; i++)
+    {
+        s_map_wipe[i] = {at[i][0], at[i][1], 0.0f, 0.0f, 0.0f, 0, 0, 0, 0};
+    }
+    Clean(s_map_wipe, 3 * sizeof(GfxVtx));
+    shaderProgramInit(&s_shadow_program);
+    shaderProgramSetVsh(&s_shadow_program, &s_shadow_dvlb->DVLE[0]);
+    shaderInstance_s *vs = s_shadow_program.vertexShader;
+    s_sh_mvp = shaderInstanceGetUniformLocation(vs, "mvp");
+    s_sh_fog = shaderInstanceGetUniformLocation(vs, "fog");
+    s_sh_map = shaderInstanceGetUniformLocation(vs, "map");
+    s_sh_edge = shaderInstanceGetUniformLocation(vs, "edge");
+    s_sh_sun = shaderInstanceGetUniformLocation(vs, "sun");
+}
+
+/* local->world->clip, row vectors.  One place for it: a shadow's depth must come
+ * out equal to that of the piece it lies on, to the last bit. */
+void __attribute__((noinline)) ToClip(float *m, const float *world, const float *vp)
+{
+    if (world == nullptr)
+    {
+        memcpy(m, vp, 16 * sizeof(float));
+        return;
+    }
+    for (int row = 0; row < 4; row++)
+    {
+        const float *a = world + row * 4;
+        for (int col = 0; col < 4; col++)
+        {
+            m[row * 4 + col] = a[0] * vp[col] + a[1] * vp[4 + col] + a[2] * vp[8 + col] +
+                               a[3] * vp[12 + col];
+        }
+    }
+}
+/* Turned screen (x' = y, y' = -x), 4:3 inside 5:3, and the chip's depth runs
+ * near = -w, far = 0. */
+void SendMvp(int at, const float *m)
+{
+    const float k = -320.0f / 400.0f;
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, at + 0, m[1], m[5], m[9], m[13]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, at + 1, k * m[0], k * m[4], k * m[8], k * m[12]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, at + 2, -m[2], -m[6], -m[10], -m[14]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, at + 3, m[3], m[7], m[11], m[15]);
+}
+} // namespace
+
 bool GfxInit(void)
 {
     static bool tried;
@@ -731,6 +829,7 @@ bool GfxInit(void)
             VitaLog("gfx: lighting registers are not where expected (%d %d)", s_lights_loc, last);
         }
     }
+    ShadowInit();
     for (int y = 0; y < 8; y++)
     {
         for (int x = 0; x < 128; x++)
@@ -775,6 +874,8 @@ void ExecBegin(void *what)
     s_batch = s_next;
 
     s_waited = false;
+    s_casting = s_map_there = s_laying = s_shadow_mode = false;
+    s_shadow_pieces = 0;
     s_camera = false;
     s_lit = false;
     s_lights_dirty = true;
@@ -801,7 +902,9 @@ void WaitForChip()
     }
     s_waited = true;
     const u64 before = svcGetSystemTick();
+    __atomic_store_n(&g_chip_since, before | 1, __ATOMIC_RELAXED);
     C3D_WaitLastFrame();
+    __atomic_store_n(&g_chip_since, 0ull, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s_chip_wait, (uint32_t)((svcGetSystemTick() - before) >> 6), __ATOMIC_RELAXED);
     s_last_chip_ms = C3D_GetDrawingTime();
     s_chip_ms += s_last_chip_ms;
@@ -1615,6 +1718,322 @@ void ExecStaticDraw(void *w)
                      c.first_index, c.index_count, c.colours);
 }
 } // namespace
+
+namespace
+{
+void ShadowState(GPU_WRITEMASK write, GPU_TESTFUNC depth, bool blend)
+{
+    C3D_DepthTest(depth != GPU_ALWAYS, depth, write);
+    C3D_AlphaTest(blend, GPU_GREATER, 0);
+    if (blend) /* the screen's own opacity stays as it is */
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+    else
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    s_shadow_mode = true;
+}
+void MapAttributes()
+{
+    C3D_BindProgram(&s_mesh_program);
+    C3D_AttrInfo *attr = C3D_GetAttrInfo();
+    AttrInfo_Init(attr);
+    AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(attr, 2, GPU_UNSIGNED_BYTE, 4);
+}
+void MapVertices(const void *v)
+{
+    C3D_BufInfo *buf = C3D_GetBufInfo();
+    BufInfo_Init(buf);
+    BufInfo_Add(buf, v, sizeof(GfxVtx), 3, 0x210);
+}
+/* The chip stops for good on a number that is not one, or too big for its 24 bits. */
+bool Fits(const float *v, int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        uint32_t bits;
+        memcpy(&bits, v + i, 4);
+        if ((bits >> 23 & 0xff) > 127 + 60)
+        {
+            static int said;
+            if (said++ < 5) VitaLog("shadow: a number the chip cannot take");
+            return false;
+        }
+    }
+    return true;
+}
+void ExecCastBegin(void *)
+{
+    s_casting = s_map_there = s_laying = false;
+    s_casters = 0;
+    if (!s_in_frame || !s_camera || s_map == nullptr)
+    {
+        return;
+    }
+    Flush();
+    s_casting = true;
+    C3D_TexBind(0, nullptr); /* the map may still be there, from the one before */
+    C3D_FrameDrawOn(s_map);
+    ShadowState(GPU_WRITE_COLOR, GPU_ALWAYS, false);
+    C3D_CullFace(GPU_CULL_NONE);
+    MapAttributes();
+    C3D_TexEnv *env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    C3D_TexEnvColor(env, 0);
+    C3D_TexEnvInit(C3D_GetTexEnv(1));
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_fog_loc, 1.0f, 1.0f, 1.0f, 0.0f);
+    for (int i = 0; i < 4; i++)
+    {
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + i, i == 0, i == 1, 0.0f, i == 2 ? -0.5f : i == 3);
+    }
+    MapVertices(s_map_wipe);
+    C3D_DrawArrays(GPU_TRIANGLES, 0, 3);
+    C3D_TexEnvColor(C3D_GetTexEnv(0), 0xffffffff);
+}
+struct CastCall { const GfxVtx *v; const uint16_t *idx; int count, has_world; float world[16]; };
+void ExecCast(void *w)
+{
+    const CastCall &c = *(const CastCall *)w;
+    if (!s_casting)
+    {
+        return;
+    }
+    float m[16];
+    ToClip(m, c.has_world ? c.world : nullptr, s_view_projection);
+    if (!Fits(m, 16))
+    {
+        return;
+    }
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 0, m[0], m[4], m[8], m[12]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 1, m[1], m[5], m[9], m[13]);
+    /* Depth is not asked for: half way, so that nothing is cut off by it. */
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 2, -0.5f * m[3], -0.5f * m[7], -0.5f * m[11], -0.5f * m[15]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_mvp_loc + 3, m[3], m[7], m[11], m[15]);
+    MapVertices(c.v);
+    C3D_DrawElements(GPU_TRIANGLES, c.count, C3D_UNSIGNED_SHORT, c.idx);
+    s_casters++;
+}
+void ExecCastEnd(void *)
+{
+    if (!s_casting)
+    {
+        return;
+    }
+    s_casting = false;
+    memcpy(s_map_vp, s_view_projection, sizeof(s_map_vp)); /* still the light's */
+    /* What was drawn goes out to the map, and what the chip remembers of the
+     * map's last picture is dropped (CitroGX, chapter 9). */
+    GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH, 1);
+    GPUCMD_AddMaskedWrite(GPUREG_TEXUNIT_CONFIG, 0x4, BIT(16));
+    C3D_FrameDrawOn(s_target);
+    s_map_there = s_casters > 0;
+}
+struct ShadowLightCall { float dark, plane[4], light[3]; };
+void ExecShadowLight(void *w)
+{
+    const ShadowLightCall &c = *(const ShadowLightCall *)w;
+    memcpy(s_sh_plane, c.plane, sizeof(s_sh_plane));
+    memcpy(s_sh_light, c.light, sizeof(s_sh_light));
+    s_sh_dark = c.dark;
+}
+struct ShadowCall { unsigned id; int first_vertex, vertex_count, first_index, index_count, has_world; float world[16]; };
+/* Boxes round every sixteen triangles of a piece.  Made once, when a shadow first comes near it. */
+const std::vector<Static::Group> &Groups(Static &s, const ShadowCall &c)
+{
+    std::vector<Static::Group> &g = s.groups[{c.first_index, c.index_count}];
+    if (g.empty())
+    {
+        g.resize((c.index_count + kGroup - 1) / kGroup);
+        for (size_t i = 0; i < g.size(); i++)
+        {
+            float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+            const int from = (int)i * kGroup, to = std::min(from + kGroup, c.index_count);
+            for (int k = from; k < to; k++)
+            {
+                const GfxStaticVtx &v = s.vertices[c.first_vertex + s.indices[c.first_index + k]];
+                const float p[3] = {v.x, v.y, v.z};
+                for (int a = 0; a < 3; a++) { lo[a] = std::min(lo[a], p[a]); hi[a] = std::max(hi[a], p[a]); }
+            }
+            for (int a = 0; a < 3; a++) { g[i].mid[a] = (lo[a] + hi[a]) * 0.5f; g[i].half[a] = (hi[a] - lo[a]) * 0.5f; }
+        }
+    }
+    return g;
+}
+/* Can the shadow fall into this box?  x and y: the map's rows, seen from -1 to 1; edge: below 0 on the lamp's side. */
+bool Falls(const Static::Group &g, const float *x, const float *y, const float *edge)
+{
+    const auto at = [&](const float *r) { return r[0] * g.mid[0] + r[1] * g.mid[1] + r[2] * g.mid[2] + r[3]; };
+    const auto wide = [&](const float *r) { return fabsf(r[0]) * g.half[0] + fabsf(r[1]) * g.half[1] + fabsf(r[2]) * g.half[2]; };
+    constexpr float kNear = 1.02f;
+    return fabsf(at(x)) <= wide(x) + kNear && fabsf(at(y)) <= wide(y) + kNear && at(edge) + wide(edge) >= 0.0f;
+}
+void ExecShadow(void *w)
+{
+    const ShadowCall &c = *(const ShadowCall *)w;
+    if (!s_in_frame || !s_camera || !s_map_there || s_sh_dark <= 0.0f)
+    {
+        return;
+    }
+    LightLock_Lock(&s_static_lock);
+    const auto found = s_static.find(c.id);
+    Static *const s = found == s_static.end() ? nullptr : &found->second;
+    LightLock_Unlock(&s_static_lock);
+    /* Only what was drawn just now: its indices then count from first_vertex. */
+    if (s == nullptr || c.index_count <= 0 || c.first_index < 0 ||
+        c.first_vertex + c.vertex_count > s->vertex_count ||
+        c.first_index + c.index_count > s->index_count)
+    {
+        return;
+    }
+    const auto off = s->rebased.find(c.first_index);
+    if ((off == s->rebased.end() ? 0 : off->second) != c.first_vertex)
+    {
+        return;
+    }
+    if (!s_laying)
+    {
+        s_laying = true;
+        Flush();
+        ShadowState(GPU_WRITE_COLOR, GPU_EQUAL, true);
+        C3D_CullFace(PORT_CULL);
+        C3D_BindProgram(&s_shadow_program);
+        C3D_AttrInfo *attr = C3D_GetAttrInfo();
+        AttrInfo_Init(attr);
+        AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
+        AttrInfo_AddLoader(attr, 1, GPU_BYTE, 4);
+        C3D_TexBind(0, &s_map_tex);
+        C3D_TexBind(1, &s_ramp);
+        C3D_TexEnv *env = C3D_GetTexEnv(0); /* black, as thick as the map is covered */
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+        env = C3D_GetTexEnv(1); /* and not on the lamp's side of her */
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
+        C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_fog, s_fog_on ? s_fog[0] : 1.0f, s_fog_on ? s_fog[1] : 1.0f,
+                      s_fog_on ? s_fog[2] : 1.0f, s_fog_on ? s_fog[3] : 0.0f);
+    }
+    const float *world = c.has_world ? c.world : nullptr;
+    float m[16], seen[16];
+    ToClip(seen, world, s_view_projection);
+    ToClip(m, world, s_map_vp); /* flat: w is 1 all over */
+    if (!Fits(seen, 16) || !Fits(m, 16) || !Fits(s_sh_plane, 4) || !Fits(s_sh_light, 3))
+    {
+        return;
+    }
+    s_shadow_pieces++;
+    SendMvp(s_sh_mvp, seen);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_map + 0, 0.5f * m[0], 0.5f * m[4], 0.5f * m[8], 0.5f * m[12] + 0.5f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_map + 1, 0.5f * m[1], 0.5f * m[5], 0.5f * m[9], 0.5f * m[13] + 0.5f);
+    static const float kSame[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float *a = world != nullptr ? world : kSame;
+    float row[4], sun[3];
+    for (int i = 0; i < 4; i++)
+    {
+        row[i] = a[i * 4] * s_sh_plane[0] + a[i * 4 + 1] * s_sh_plane[1] + a[i * 4 + 2] * s_sh_plane[2] +
+                 a[i * 4 + 3] * s_sh_plane[3];
+    }
+    float size = 0.0f;
+    for (int i = 0; i < 3; i++)
+    {
+        sun[i] = a[i * 4] * s_sh_light[0] + a[i * 4 + 1] * s_sh_light[1] + a[i * 4 + 2] * s_sh_light[2];
+        size += sun[i] * sun[i];
+    }
+    size = size > 1e-12f ? 1.0f / (127.0f * sqrtf(size)) : 0.0f;
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_edge, row[0] / 40.0f, row[1] / 40.0f, row[2] / 40.0f, row[3] / 40.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_sun, sun[0] * size, sun[1] * size, sun[2] * size, s_sh_dark);
+    C3D_BufInfo *buf = C3D_GetBufInfo();
+    BufInfo_Init(buf);
+    BufInfo_Add(buf, s->vertices + c.first_vertex, sizeof(GfxStaticVtx), 1, 0x0);
+    BufInfo_Add(buf, s->normals + c.first_vertex * 4, 4, 1, 0x1);
+    s_shadow_all += c.index_count / 3;
+    const float mx[4] = {m[0], m[4], m[8], m[12]}, my[4] = {m[1], m[5], m[9], m[13]};
+    const std::vector<Static::Group> &groups = Groups(*s, c);
+    const int count = (int)groups.size();
+    for (int i = 0; i < count;)
+    {
+        if (!g_shadow_whole && !Falls(groups[i], mx, my, row)) { i++; continue; }
+        int end = i + 1, last = end; /* one that is missed costs less than a new draw */
+        while (end < count && end - last < 2)
+        {
+            if (g_shadow_whole || Falls(groups[end], mx, my, row)) last = end + 1;
+            end++;
+        }
+        const int from = i * kGroup, n = std::min(last * kGroup, c.index_count) - from;
+        C3D_DrawElements(GPU_TRIANGLES, n, C3D_UNSIGNED_SHORT, s->indices + c.first_index + from);
+        s_shadow_drawn += n / 3;
+        i = last;
+    }
+}
+void ExecShadowsDone(void *)
+{
+    if (s_in_frame && s_shadow_mode)
+    {
+        LeaveShadows();
+    }
+    __atomic_add_fetch(&g_shadow_pieces, s_shadow_pieces, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_shadow_drawn, s_shadow_drawn, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_shadow_all, s_shadow_all, __ATOMIC_RELAXED);
+    s_shadow_pieces = s_shadow_drawn = s_shadow_all = 0;
+    s_map_there = s_laying = false;
+}
+} // namespace
+
+/* The game thread's side.  The light's camera is set with GfxSetCamera. */
+void GfxShadowBegin(void) { if (g_rec) { DrawCoreAlloc(ExecCastBegin, 0); DrawCoreSend(0); } }
+void GfxShadowEnd(void)   { if (g_rec) { DrawCoreAlloc(ExecCastEnd, 0); DrawCoreSend(0); } }
+void GfxShadowsDone(void) { if (g_rec) { DrawCoreAlloc(ExecShadowsDone, 0); DrawCoreSend(0); } }
+void GfxShadowCast(const float *world, const GfxVtx *v, const uint16_t *idx, int count)
+{
+    if (!g_rec || v == nullptr || idx == nullptr || count <= 0)
+    {
+        return;
+    }
+    CastCall *c = (CastCall *)DrawCoreAlloc(ExecCast, sizeof(CastCall));
+    c->v = v;
+    c->idx = idx;
+    c->count = count;
+    c->has_world = world != nullptr;
+    if (world != nullptr)
+    {
+        memcpy(c->world, world, sizeof(c->world));
+    }
+    DrawCoreSend(0);
+}
+void GfxShadowLight(float dark, const float *plane, const float *to_light)
+{
+    if (!g_rec)
+    {
+        return;
+    }
+    ShadowLightCall *c = (ShadowLightCall *)DrawCoreAlloc(ExecShadowLight, sizeof(ShadowLightCall));
+    c->dark = dark;
+    memcpy(c->plane, plane, sizeof(c->plane));
+    memcpy(c->light, to_light, sizeof(c->light));
+    DrawCoreSend(0);
+}
+void GfxShadowDraw(const float *world, unsigned id, int first_vertex, int vertex_count, int first_index,
+                   int index_count)
+{
+    if (!g_rec)
+    {
+        return;
+    }
+    ShadowCall *c = (ShadowCall *)DrawCoreAlloc(ExecShadow, sizeof(ShadowCall));
+    *c = {id, first_vertex, vertex_count, first_index, index_count, world != nullptr, {}};
+    if (world != nullptr)
+    {
+        memcpy(c->world, world, sizeof(c->world));
+    }
+    DrawCoreSend(0);
+}
 
 void GfxStaticRelease(unsigned id)
 {

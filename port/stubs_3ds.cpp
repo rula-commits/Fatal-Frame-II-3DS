@@ -19,7 +19,7 @@ int g_vitaOpt2 = 1, g_vitaOpt7 = 0, g_vitaDetail = 0, g_vitaVerify = 0;
 int VitaLitEnabled(void) { return 0; }
 float *VitaResidentBaked(unsigned, unsigned, unsigned, unsigned) { return nullptr; }
 /* VitaUnitCulled is in renderer_3ds.cpp. */
-int VitaBlockUnshadowed(const float *, const float (*)[4]) { return 0; }
+/* VitaBlockUnshadowed too. */
 void VitaBlendList(float (*)[4], const float (*)[4], int, const float (*)[4], const float (*)[4], int) {}
 /* VitaDrawFlames and VitaDrawParticles are in renderer_3ds.cpp. */
 int VitaDrawResidentLit(unsigned, unsigned, unsigned, unsigned, unsigned, const VitaLightSetup *,
@@ -108,6 +108,13 @@ void VitaHarnessFrame(void)
             none = __atomic_exchange_n(&g_no_mist[1], 0u, __ATOMIC_RELAXED);
             if (off + none != 0)
                 VitaLog(" pieces without mist: %u off, %u set to none", off, none);
+        }
+        {
+            extern unsigned g_shadow_pieces, g_shadow_drawn, g_shadow_all;
+            const unsigned n = __atomic_exchange_n(&g_shadow_pieces, 0u, __ATOMIC_RELAXED);
+            const unsigned drawn = __atomic_exchange_n(&g_shadow_drawn, 0u, __ATOMIC_RELAXED);
+            const unsigned all = __atomic_exchange_n(&g_shadow_all, 0u, __ATOMIC_RELAXED);
+            if (n) VitaLog(" shadows: %u pieces a picture, %u of their %u triangles", n / s_frames, drawn / s_frames, all / s_frames);
         }
         VitaLog(" chip drawing: %.1f ms/frame, commands %d%% full", chip_ms, (int)(command_peak * 100.0f));
         if (busy != 0) { /* drawing on the extra core */

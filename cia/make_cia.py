@@ -168,11 +168,31 @@ def silent_cwav(rate=32000, frames=8000):
     return head + info.ljust(info_size, b"\0") + struct.pack("<4sI", b"DATA", data_size).ljust(data_size, b"\0")
 
 
+def banner_from_icon(path):
+    """The icon's picture on the left, fading into its own dark, and the name beside it."""
+    pic = Image.open(path).convert("RGB")
+    side = min(pic.size)
+    pic = pic.crop(((pic.width - side) // 2, (pic.height - side) // 2, (pic.width + side) // 2, (pic.height + side) // 2))
+    dark = (10, 7, 9)
+    img = Image.new("RGB", (256, 128), dark)
+    fade = Image.new("L", (128, 128), 255)
+    for x in range(100, 128):
+        fade.paste(255 * (127 - x) // 27, (x, 0, x + 1, 128))
+    img.paste(pic.resize((128, 128), Image.LANCZOS), (0, 0), fade)
+    g = ImageDraw.Draw(img)
+    for text, points, y, colour in [("FATAL", 26, 36, (232, 224, 214)), ("FRAME II", 22, 66, (232, 224, 214)),
+                                    ("3DS port", 14, 96, (205, 50, 56))]:
+        g.text((190, y), text, font=ImageFont.truetype(FONT, points), fill=colour, anchor="mm")
+    return img
+
+
 def banner(out):
     img = lettering((256, 128), [("FATAL FRAME II", 24, 52, (232, 224, 214)),
                                  ("3DS port test", 16, 88, (190, 40, 48))])
     if os.environ.get("FF2_BANNER"):  # a 256x128 picture of your own, for your own console
         img = Image.open(os.environ["FF2_BANNER"]).convert("RGB").resize((256, 128), Image.LANCZOS)
+    elif os.environ.get("FF2_ICON"):
+        img = banner_from_icon(os.environ["FF2_ICON"])
     def rgba4444(c):
         r, g, b = c
         return ((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | 0xF
@@ -199,9 +219,6 @@ def main():
         smdh(p("icon.smdh"))
         banner(p("banner.bnr"))
         rsf = open(os.path.join(HERE, "ff2.rsf")).read()
-        if os.environ.get("FF2_ICON"):  # its own number: the HOME Menu keeps old icons by number
-            assert rsf.count("0x0FF22") == 1
-            rsf = rsf.replace("0x0FF22", "0x0FF23")
         open(p("ff2.rsf"), "w").write(rsf)
         common = ["-rsf", p("ff2.rsf"), "-elf", p("ff2.elf"),
                   "-icon", p("icon.smdh"), "-banner", p("banner.bnr")]

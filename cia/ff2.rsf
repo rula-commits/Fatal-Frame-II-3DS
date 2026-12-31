@@ -9,7 +9,7 @@ BasicInfo:
 
 TitleInfo:
   Category: Application
-  UniqueId: 0x0FF22
+  UniqueId: 0x0FF23
 
 Option:
   UseOnSD: true

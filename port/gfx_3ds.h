@@ -88,6 +88,19 @@ GfxTex *GfxShotLast(int keep, int *columns);
 int     GfxShotIndex(const GfxTex *t);
 int     GfxColumns(void);
 bool    GfxDrewSomething(void);
+/* Shadows: Begin, the light's camera already set; Cast for each part of the
+ * character; End; the scene's camera set again; Light; Draw for each piece of the
+ * room drawn before in this picture that the shadow can reach; Done, once. */
+void GfxShadowBegin(void);
+void GfxShadowCast(const float *world, const GfxVtx *v, const uint16_t *idx, int count);
+void GfxShadowEnd(void);
+void GfxShadowLight(float dark, const float *plane, const float *to_light);
+void GfxShadowDraw(const float *world, unsigned id, int first_vertex, int vertex_count, int first_index,
+                   int index_count);
+void GfxShadowsDone(void);
+extern unsigned g_shadow_pieces, g_shadow_drawn, g_shadow_all;
+extern int      g_shadow_whole;
+extern unsigned long long g_chip_since;
 extern unsigned g_no_mist[2]; /* 3D pieces drawn with the mist off; set to none */
 void GfxSetDepth(unsigned long long test_reg);
 void GfxSetDepthWrite(bool write);

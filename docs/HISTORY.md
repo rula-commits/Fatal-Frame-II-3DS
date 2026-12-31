@@ -194,6 +194,87 @@ screen aims at that moment, so only FREEZE on the camera page is let through; op
 `SavePhoto` (main_3ds.cpp) writes the newest finished picture as a BMP: 640x480 when the wide picture
 is on (each line twice), else 320x240.
 
+## Test 41: a drawn menu, shadows, a glitch note, and a demo
+Played before it, on a console: test 40, from the start into chapter 2, with a ghost fight.
+
+- **Menu:** `port/panel_3ds.cpp` draws the bottom screen as old paper with four tabs. It knows nothing of the
+  console, so `tools/panel_test` draws the same pages on a PC. Buttons act when the finger is lifted. The picture
+  settings are kept in `picture.txt`. TITLE and QUIT ask in a box.
+- **Shadows:** the game always worked out a light, a camera, and the pieces for each character's shadow; the
+  port left at once (MhCtlDrawShadow). The renderer's half follows CitroGX, chapter 25: the outline into a 128x128 map in the
+  chip's memory, then the room's pieces it can reach once more, only where the depth is equal
+  ("shadows" in `port/gfx_3ds.cpp`, `port/shaders/shadow.v.pica`). Two changes from the PS2: furniture casts none
+  (every object against every piece is too much here), and Mio has one also where she carries the light herself.
+- **Trial:** the shadows had not run with the game when this was built. `shadows_first_try.txt` lies on the
+  card until 300 are drawn; a start that finds it turns them off.
+- **Bench:** `tools/pica_test` runs `gfx_3ds.cpp` and citro3d on CitroGX's software PICA200. It found two faults in the
+  new code that the console would have shown: lights overwritten after a shadow (characters drawn solid black), and the map
+  read while it was still being drawn to.
+- **Glitch note:** Game page, REPORT. One picture's rooms, doors, and things as words in `report_001.txt`: drawn, left out, how
+  bright, and where on the screen. Held a second it saves the whole picture too (`pictureN.bin`: game data, not to be shared).
+- **Unlit surfaces:** now a little light at brightness 1 and 2 as well (PortFillLight).
+- **App number:** 0x0FF23 for every build from now on, with or without an icon of your own, so that one replaces
+  the other. Tests up to 40 with the plain icon were 0x0FF22 and stay on the console beside it until deleted.
+- **Demo:** `demo.txt` (see `docs/demo.txt`) works the menu by itself, for a video.
+
+Open: a black rectangle where a door should be, at the end of a corridor. As flat and dark in the photo as the bars beside the
+picture, so probably nothing is drawn there. Wrong guesses ruled out by reading: the light's camera left behind by the shadow pass
+(the pass was off), a mirrored placement (doors have none), and the shape cache.
+
+## Test 42: a freeze during a ghost's grab
+Played before it, on a console: test 41, 7 min 41 s, shadows on. Just after a ghost took hold for the third time everything stopped but
+the sound: no more steps, no more lines in the log.
+
+- **Found by reading, not proven to be this freeze:** the shadow's map got a size worked out from the character's box, and
+  `g3dLogi2` never comes back for a box over about 8,500 units or an endless one (`CalcShadowHeight` in `gra3dShadow.c`). The size was
+  written over straight after, so it is now left out. Until test 41 none of this ran.
+- **Guards:** no shadow from a box, light, or matrix that is not finite or is far too big (`PortShadowSane`, `Fits`). The graphics chip
+  stops for good on such a number. The log says "shadow left out" when it happens.
+- **Watchdog:** no step for ten seconds writes `stuck.txt`: what the game, the drawing core, and the chip were at. From then on
+  START+SELECT, held half a second, leaves the game.
+- **Measured in that log:** at 400 columns with shadows, 17.8 to 20.1 ms of chip time and 29.9 pictures a second in steady places. At
+  800 columns with shadows the chip needed 33 to 38 ms where AUTO gave the width up.
+
+## Test 43: walking with the camera raised, and the filament back
+- **Sticks:** with the Camera Obscura raised the circle pad walks, at the game's own pace, and the C-stick aims. The PS2 game has it the
+  other way round. The game's own setting for this (Options, from the title) now changes nothing.
+- **The filament went missing with shadows on.** The shadow pass sets a 256x256 clipping window, and the call that puts the old one
+  back had been left out with the rest of the PS2's shadow picture. Whatever the game drew later in the step was cut off outside the top left.
+  The item messages too: in a test 42 log one waited unseen for 24 seconds, which looked like a freeze.
+- **Banner:** with `FF2_ICON` set and no `FF2_BANNER`, the top screen's picture is made from the icon's.
+
+## Test 44: a steady menu
+Played before it, on a console: test 43. The player reported that all worked, but for some flicker on the bottom screen, and that no
+black rectangle was seen. Nothing was changed on purpose for the rectangle, so it is not counted as cured.
+
+- **Flicker on the bottom screen:** the menu was drawn straight onto the picture on show, paper first and writing after, each time
+  the speed figure changed. It is now drawn out of sight, and only the columns that differ are copied over.
+
+## Test 45: saving a photo
+A film of the demo on a console (test 43 or 44, its log not seen) shows the game stopped for the last ten seconds, from the moment Save Photo
+was let go. The log came later (see test 46): the photo was saved, after 17.8 seconds.
+
+- **Saving is a thread of its own** now, in pieces of 32 KB, and the log names each step. The game goes on meanwhile.
+- **The demo** walked the photo view's camera through a wall in a narrow passage. It now goes a short way, straight on.
+
+## Test 46: cheaper shadows, quicker photos
+From the log of test 44: a photo of 921,600 bytes took 17.8 seconds. The C library hands its 1 KB buffer to the card each time it is full, and each
+time costs about 20 ms. With a 64 KB buffer that is 15 times instead of 900.
+
+- **Shadows:** each piece of a room is split once into groups of 16 triangles with a box round each (`Groups` in `port/gfx_3ds.cpp`), and only
+  groups the shadow can fall into are drawn again. On the bench: 848 of 4,168 triangles, and not one dot of the picture different. A character
+  less than eleven lines tall casts none. The log now counts the triangles. Not measured on a console yet.
+- **Doors:** every few seconds one picture is looked through for doors near her and on the screen of which nothing is drawn, or without
+  light. The log then has a line that begins with LOOK. This is for the black rectangle.
+- **Demo:** the shadows are shown from behind her, with the camera raised.
+
+## Test 47: shadows as dark as on the PS2
+Found by running test 46 in the Azahar emulator with a small part of the game's data, which its owner collected on the console.
+
+- **Shadows were half as dark as they should be,** and could hardly be seen. The game's figure is an alpha of the PS2's graphics chip, where 128
+  is all of it: `_CalcColor` halves a full light to 127 for that reason. The code taken over divided it by 255. In the first house: 0.25 before, 0.49 now.
+- Seen in the emulator: the shadows lie under the feet, where the overhead light puts them; the menu, the demo, and saving a photo work.
+
 ## Icon and banner of your own
-`FF2_ICON=square.png FF2_BANNER=wide.png` with `cia/make_cia.py` puts your own pictures on the icon and the top screen.
+`FF2_ICON=square.png` (and `FF2_BANNER=wide.png`, if the top screen is to have a picture of its own) with `cia/make_cia.py` puts your own pictures on the icon and the top screen.
 Do not release one made from the game's art.

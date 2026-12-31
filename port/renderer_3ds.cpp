@@ -30,6 +30,9 @@
 #include <vector>
 
 extern "C" float PortFillLight(void); /* port/main_3ds.cpp */
+int port_report; /* 1 asked for, 2 this picture is being listed, 3 only its doors are looked at, below 0: written, its number */
+/* While a picture is listed: pieces of the thing being drawn, and their brightest colour. */
+extern "C" { int port_pieces, port_skipped, port_bright; }
 namespace
 {
 constexpr float kLogicalWidth = 640.0f;
@@ -467,10 +470,17 @@ MeshStream s_mesh;
 bool       s_camera_set;
 float      s_view_projection[16]; /* row-vector, for culling */
 
-/* Casters go to the shadow map and receivers sample it: neither is drawn yet. */
+/* Shadows (gfx_3ds.cpp).  A caster's shapes go to the outline map, whatever draws
+ * them; a receiver comes by PortShadowReceive() only. */
+bool  s_shadows_on = true, s_shadow_live; /* live: a map is being made or used */
+bool  s_shadow_camera_kept;
+float s_view_now[16], s_projection_now[16], s_shadow_view[16], s_shadow_projection[16];
+float s_shadow_clip[16]; /* world -> the light's picture */
+float s_shadow_plane[4], s_shadow_dark;
+bool Casting() { return s_shadow_live && s_caster_depth > 0; }
 bool MeshWanted()
 {
-    return GfxRecording() && s_camera_set && s_caster_depth <= 0 && s_receiver_depth <= 0;
+    return GfxRecording() && s_camera_set && s_receiver_depth <= 0 && (s_caster_depth <= 0 || s_shadow_live);
 }
 
 /* The game's light image, in the order the shader takes it. */
@@ -701,6 +711,11 @@ void DrawStream()
         const uint32_t k = s_mesh.indexed ? s_mesh.indices[i] : (uint32_t)i;
         idx[i] = (uint16_t)(k < n ? k : 0);
     }
+    if (Casting())
+    {
+        GfxShadowCast(s_mesh.has_world ? s_mesh.world : nullptr, v, idx, (int)count);
+        return;
+    }
     int8_t *normals = nullptr;
     if (s_mesh.lit)
     {
@@ -726,7 +741,16 @@ bool PortStreamBegin(PortStream *s, const void *tex0, const void *held, int vert
     {
         return false;
     }
-    s->tex = MeshTexture((const sceGsTex0 *)tex0, held, &s->us, &s->vs);
+    if (Casting()) /* an outline: no picture, no light */
+    {
+        s->tex = nullptr;
+        s->us = s->vs = 0.0f;
+        lit = false;
+    }
+    else
+    {
+        s->tex = MeshTexture((const sceGsTex0 *)tex0, held, &s->us, &s->vs);
+    }
     s->v = (GfxVtx *)GfxFrameAlloc((uint32_t)vertices * sizeof(GfxVtx));
     s->idx = (uint16_t *)GfxFrameAlloc((uint32_t)indices * 2);
     s->normals = lit ? (int8_t *)GfxFrameAlloc((uint32_t)vertices * 4) : nullptr;
@@ -737,6 +761,16 @@ void PortStreamDraw(const PortStream *s, const float *world, const void *lights,
                     int indices)
 {
     MioPanProfileScope scope(MIOPAN_PROFILE_RENDERER_RECORD);
+    if (Casting())
+    {
+        GfxShadowCast(world, s->v, s->idx, indices);
+        return;
+    }
+    if (port_report >= 2)
+    {
+        port_pieces++;
+        port_bright = 255; /* lit as it goes */
+    }
     if (lights != nullptr)
     {
         FillLights(&s_mesh.lights, *(const MioPanLightState *)lights);
@@ -797,7 +831,60 @@ int VitaUnitCulled(const float *world, const float *b)
         if (cz < 0.0f) here |= 32;
         outside &= here;
     }
+    if (port_report >= 2 && outside != 0) port_skipped++;
     return outside != 0 ? 1 : 0;
+}
+
+/* Can the shadow not reach this box?  Beside the light's picture, or all of it on
+ * the lamp's side of the character. */
+bool PortShadowMisses(const float *world, const float *b)
+{
+    if (!s_shadow_live || s_shadow_dark <= 0.0f)
+    {
+        return true;
+    }
+    if (b == nullptr)
+    {
+        return false;
+    }
+    unsigned outside = 0x1f;
+    for (int i = 0; i < 8 && outside != 0; i++)
+    {
+        const float l[3] = {b[(i & 1) ? 3 : 0], b[(i & 2) ? 4 : 1], b[(i & 4) ? 5 : 2]};
+        float       w[3] = {l[0], l[1], l[2]};
+        for (int k = 0; world != nullptr && k < 3; k++)
+        {
+            w[k] = l[0] * world[k] + l[1] * world[4 + k] + l[2] * world[8 + k] + world[12 + k];
+        }
+        const float *m = s_shadow_clip;
+        const float cx = w[0] * m[0] + w[1] * m[4] + w[2] * m[8] + m[12];
+        const float cy = w[0] * m[1] + w[1] * m[5] + w[2] * m[9] + m[13];
+        const float cw = w[0] * m[3] + w[1] * m[7] + w[2] * m[11] + m[15];
+        const float pz = w[0] * s_shadow_plane[0] + w[1] * s_shadow_plane[1] + w[2] * s_shadow_plane[2] +
+                         s_shadow_plane[3];
+        unsigned here = 0;
+        if (cx > cw) here |= 1;
+        if (cx < -cw) here |= 2;
+        if (cy > cw) here |= 4;
+        if (cy < -cw) here |= 8;
+        if (pz < 0.0f) here |= 16;
+        outside &= here;
+    }
+    return outside != 0;
+}
+/* The same for a block's eight corners, before any of it is looked at (gra3dShadow.c). */
+int VitaBlockUnshadowed(const float *world, const float (*c)[4])
+{
+    float b[6] = {c[0][0], c[0][1], c[0][2], c[0][0], c[0][1], c[0][2]};
+    for (int i = 1; i < 8; i++)
+    {
+        for (int k = 0; k < 3; k++)
+        {
+            b[k] = std::min(b[k], c[i][k]);
+            b[3 + k] = std::max(b[3 + k], c[i][k]);
+        }
+    }
+    return PortShadowMisses(world, b) || VitaUnitCulled(world, b) > 0;
 }
 
 const uint32_t *VitaRendererReadDisplay(void) { return nullptr; }
@@ -810,6 +897,10 @@ extern int port_remake_textures;
 void PortFrameBegins(void);
 void PortMeterTick(bool drawn);
 void PortPackFence(void); /* miopan_graph3d.cpp */
+extern "C" void PortReportBegin(void); /* map_3ds.cpp */
+extern "C" int  PortReportEnd(void);
+extern "C" const char *volatile port_where; /* main_3ds.cpp */
+extern "C" void PortShadowTrial(void); /* main_3ds.cpp */
 
 extern "C" {
 
@@ -823,6 +914,20 @@ void MioPan_RendererBeginFrame(void)
     s_photo_covers = false;
     EnsureSettings();
     PortFrameBegins();
+    if (port_report == 1 && !port_skip_draw)
+    {
+        port_report = 2;
+        PortReportBegin();
+    }
+    else if (port_report == 0 && !port_skip_draw)
+    {
+        static int n;
+        if (++n % 60 == 0) /* every few seconds, a look at the doors: map_3ds.cpp */
+        {
+            port_report = 3;
+            port_pieces = port_skipped = port_bright = 0;
+        }
+    }
     if (!port_skip_draw)
     {
         MioPanProfileScope scope(MIOPAN_PROFILE_RENDERER_ACQUIRE);
@@ -895,10 +1000,16 @@ void MioPan_RendererEndFrame(void)
     ReadTest();
 #endif
     PortJumpTick();
+    if (port_report == 2)
+    {
+        port_report = PortReportEnd();
+    }
+    if (port_report == 3) port_report = 0;
     if (!port_skip_draw)
     {
         PortMapFrame();
     }
+    port_where = "waiting for the drawing core";
     PortPackFence(); /* the next step may change or unload any model */
     {
         MioPanProfileScope scope(MIOPAN_PROFILE_RENDERER_ACQUIRE);
@@ -1161,6 +1272,8 @@ void MioPan_RendererSet3DViewProjection(const float *view, const float *projecti
 {
     if (view != nullptr && projection != nullptr)
     {
+        memmove(s_view_now, view, sizeof(s_view_now));
+        memmove(s_projection_now, projection, sizeof(s_projection_now));
         for (int row = 0; row < 4; row++)
         {
             for (int col = 0; col < 4; col++)
@@ -1553,7 +1666,7 @@ static int DrawResident(unsigned int mesh, unsigned int first_vertex,
     {
         return 0;
     }
-    if (!MeshWanted())
+    if (!MeshWanted() || Casting())
     {
         return 1;
     }
@@ -1569,6 +1682,16 @@ static int DrawResident(unsigned int mesh, unsigned int first_vertex,
      * core's work; only a plain copy of them is made here. */
     const size_t head = offsetof(RoomJob, rgba);
     const size_t floats = rgba8 != nullptr ? 0 : vertex_count * 4 * sizeof(float);
+    if (port_report >= 2)
+    {
+        port_pieces++;
+        for (unsigned i = 0; i < vertex_count * 3; i++)
+        {
+            const float c = rgba8 != nullptr ? (float)((const uint8_t *)rgba8)[i / 3 * 4 + i % 3]
+                                             : rgba[i / 3 * 4 + i % 3] * 255.0f;
+            port_bright = std::max(port_bright, (int)c);
+        }
+    }
     if (rgba8 != nullptr)
     {
         memcpy(colours, rgba8, vertex_count * 4);
@@ -1826,19 +1949,151 @@ unsigned int MioPan_RendererLightSourceEpoch(void) { return 0; }
 void MioPan_RendererSetFlashlightSource(const float *, const float *,
                                         const float *, const float *) {}
 
-void MioPan_RendererShadowBeginCaster(void) { s_caster_depth++; }
-void MioPan_RendererShadowEndCaster(void) { s_caster_depth--; }
+/* ---- shadows ------------------------------------------------------------ */
+
+/* Is this a body and a light a shadow can be made from?  gra3dMisc.c asks before any of it is used. */
+int PortShadowSane(const float (*box)[4], const float *pos, const float *dir, const float *colour, int kind_ok)
+{
+    bool  good = kind_ok != 0;
+    float low[3], high[3], size = 0.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        good = good && !NotFinite(&pos[k]) && !NotFinite(&dir[k]) && !NotFinite(&colour[k]);
+        low[k] = high[k] = box[0][k];
+        for (int i = 0; i < 8; i++)
+        {
+            good = good && !NotFinite(&box[i][k]);
+            low[k] = std::min(low[k], box[i][k]);
+            high[k] = std::max(high[k], box[i][k]);
+        }
+        size = std::max(size, high[k] - low[k]);
+    }
+    good = good && size > 1.0f && size < 4000.0f;
+    if (good && s_camera_set) /* too small on the screen for its shadow to be made out? */
+    {
+        const float *m = s_view_projection;
+        float top = 1e30f, bottom = -1e30f;
+        bool ahead = true;
+        for (int i = 0; i < 8; i++)
+        {
+            const float w = box[i][0] * m[3] + box[i][1] * m[7] + box[i][2] * m[11] + m[15];
+            const float y = box[i][0] * m[1] + box[i][1] * m[5] + box[i][2] * m[9] + m[13];
+            ahead = ahead && w > 1.0f;
+            top = std::min(top, y / w);
+            bottom = std::max(bottom, y / w);
+        }
+        if (ahead && bottom - top < 0.09f) return 0; /* of 2: eleven lines of 240 */
+    }
+    static int said;
+    if (!good && said < 10)
+    {
+        said++;
+        VitaLog("shadow left out: box %.0f %.0f %.0f to %.0f %.0f %.0f, light kind %s", (double)low[0], (double)low[1],
+                (double)low[2], (double)high[0], (double)high[1], (double)high[2], kind_ok ? "fine" : "not usable");
+    }
+    return good;
+}
+/* Is there any use in building them for this step? (MhCtlDrawShadow) */
+int  PortShadowsWanted(void) { return s_shadows_on && !port_skip_draw && GfxRecording(); }
+void PortShadowsSet(int on) { s_shadows_on = on != 0; }
+void PortShadowsDone(void)
+{
+    s_shadow_live = false;
+    GfxShadowsDone();
+    PortShadowTrial();
+}
+void MioPan_RendererShadowSaveCamera(void)
+{
+    s_shadow_camera_kept = s_camera_set;
+    memcpy(s_shadow_view, s_view_now, sizeof(s_shadow_view));
+    memcpy(s_shadow_projection, s_projection_now, sizeof(s_shadow_projection));
+}
+void MioPan_RendererShadowRestoreCamera(void)
+{
+    if (s_shadow_camera_kept)
+    {
+        MioPan_RendererSet3DViewProjection(s_shadow_view, s_shadow_projection);
+    }
+}
+void MioPan_RendererShadowBeginCaster(void)
+{
+    if (s_caster_depth++ != 0)
+    {
+        return;
+    }
+    s_shadow_live = s_shadows_on && s_camera_set && GfxRecording();
+    s_shadow_dark = 0.0f;
+    if (s_shadow_live)
+    {
+        GfxShadowBegin();
+    }
+}
+void MioPan_RendererShadowEndCaster(void)
+{
+    if (s_caster_depth > 0)
+    {
+        s_caster_depth--;
+    }
+    if (s_caster_depth == 0 && s_shadow_live)
+    {
+        memcpy(s_shadow_clip, s_view_projection, sizeof(s_shadow_clip)); /* the light's, still */
+        GfxShadowEnd();
+    }
+}
 void MioPan_RendererShadowBeginReceiver(void) { s_receiver_depth++; }
-void MioPan_RendererShadowEndReceiver(void) { s_receiver_depth--; }
-int  MioPan_RendererShadowReceiverActive(void)
+void MioPan_RendererShadowEndReceiver(void)
+{
+    if (s_receiver_depth > 0)
+    {
+        s_receiver_depth--;
+    }
+}
+int MioPan_RendererShadowReceiverActive(void)
 {
     return s_receiver_depth > 0 && s_caster_depth <= 0;
 }
-void MioPan_RendererShadowSetStrength(float) {}
-void MioPan_RendererShadowSetProjector(const float *, const float *, const float *) {}
-void MioPan_RendererShadowReset(void) { s_caster_depth = s_receiver_depth = 0; }
-void MioPan_RendererShadowSaveCamera(void) {}
-void MioPan_RendererShadowRestoreCamera(void) {}
+void MioPan_RendererShadowSetStrength(float dark)
+{
+    s_shadow_dark = NotFinite(&dark) || dark < 0.0f ? 0.0f : dark > 1.0f ? 1.0f : dark;
+}
+/* The last of the game's calls before the receivers. */
+void MioPan_RendererShadowSetProjector(const float *plane, const float *to_light, const float *)
+{
+    memcpy(s_shadow_plane, plane, sizeof(s_shadow_plane));
+    for (int i = 0; i < 4; i++)
+    {
+        if (NotFinite(&plane[i]) || (i < 3 && NotFinite(&to_light[i])))
+        {
+            s_shadow_dark = 0.0f;
+        }
+    }
+    if (s_shadow_live)
+    {
+        GfxShadowLight(s_shadow_dark, plane, to_light);
+    }
+    static int said;
+    if (s_shadow_live && said < 6)
+    {
+        said++;
+        VitaLog("shadow: %.2f dark, light from %.2f %.2f %.2f", (double)s_shadow_dark, (double)to_light[0],
+                (double)to_light[1], (double)to_light[2]);
+    }
+}
+void MioPan_RendererShadowReset(void)
+{
+    s_caster_depth = s_receiver_depth = 0;
+    s_shadow_live = false;
+}
+/* A piece of a room the shadow may lie on; it was drawn in this picture before. */
+void PortShadowReceive(unsigned mesh, const float *bounds, const float *world, int first_vertex,
+                       int vertex_count, int first_index, int index_count)
+{
+    if (!s_shadow_live || s_caster_depth > 0 || s_shadow_dark <= 0.0f || PortShadowMisses(world, bounds))
+    {
+        return;
+    }
+    GfxShadowDraw(world, mesh, first_vertex, vertex_count, first_index, index_count);
+}
 
 /* ---- settings ---------------------------------------------------------- */
 

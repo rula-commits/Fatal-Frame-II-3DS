@@ -14,3 +14,4 @@ arm-none-eabi-g++ $CFL -std=gnu++20 -O2 -g -Wall -I$P/src/SDL/include -I$P/obj/c
 arm-none-eabi-g++ $CFL -std=gnu++20 -O2 -g -Wall -I$P/src/citro3d/include -c $P/port/gfx_3ds.cpp -o $O/port_gfx_3ds.o
 arm-none-eabi-g++ $CFL -std=gnu++20 -O2 -g -Wall -I$P/src/citro3d/include -c $P/port/movie_3ds.cpp -o $O/port_movie_3ds.o
 arm-none-eabi-g++ $CFL -std=gnu++20 -O2 -g -Wall -I$P/src/SDL/include -I$P/obj/cmake4/SDL/include-revision -c $P/port/dirlist_3ds.cpp -o $O/port_dirlist_3ds.o
+arm-none-eabi-g++ $CFL -std=gnu++20 -O2 -g -Wall -c $P/port/panel_3ds.cpp -o $O/port_panel_3ds.o

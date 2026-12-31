@@ -31,6 +31,7 @@ void     DrawCoreFence(uint32_t mark);
 /* All the waiting of the sending thread so far, system ticks / 64; wraps. */
 uint32_t DrawCoreWaited(void);
 void DrawCoreIdled(uint32_t ticks64);
+uint32_t DrawCoreRunning(uint32_t *left); /* what it is at, and how many words wait */
 void     DrawCoreTakeStats(uint32_t *busy, uint32_t *waited);
 
 #ifdef __cplusplus
