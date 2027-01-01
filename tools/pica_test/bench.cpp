@@ -186,7 +186,8 @@ int main(int argc, char **argv) {
         printf("%s: %d columns, %u pieces darkened, %u of %u triangles\n", name, g_rows, g_shadow_pieces, g_shadow_drawn, g_shadow_all);
         if (on == 1 && g_shadow_drawn * 4 > g_shadow_all) { puts("too much of the room is drawn again"); bad++; }
     }
-    for (int w = 0; w < 2; w++) { const Pic &a = out[w * 3], &b = out[w * 3 + 1]; if (b.p != out[w * 3 + 2].p) { puts("leaving triangles out changed the picture"); bad++; } long darker = 0, lighter = 0; for (size_t i = 0; i < a.p.size(); i++) { darker += b.p[i] + 3 < a.p[i]; lighter += b.p[i] > a.p[i] + 3; }
+    for (int w = 0; w < 2; w++) { const Pic &a = out[w * 3], &b = out[w * 3 + 1]; { const Pic &c = out[w * 3 + 2]; long off = 0, far = 0; int most = 0; for (size_t i = 0; i < b.p.size(); i++) { const int e = abs(b.p[i] - c.p[i]); off += e > 0; far += e > 4; most = std::max(most, e); }
+          printf("%s: cut to the shadow, %ld of %zu numbers differ from whole triangles, %ld by more than 4, at most %d\n", w ? "wide" : "normal", off, b.p.size(), far, most); if (far * 2000 > (long)b.p.size()) { puts("cutting changed the picture"); bad++; } } long darker = 0, lighter = 0; for (size_t i = 0; i < a.p.size(); i++) { darker += b.p[i] + 3 < a.p[i]; lighter += b.p[i] > a.p[i] + 3; }
         printf("%s: %.1f%% darker, %ld lighter\n", w ? "wide" : "normal", 100.0 * darker / a.p.size(), lighter); if (darker == 0 || lighter > 0) bad++;
         const int px = a.w * 0.434f, py = 110; if (memcmp(&a.p[(py * a.w + px) * 3], &b.p[(py * a.w + px) * 3], 3)) { puts("the figure changed colour"); bad++; } }
     g_shadow_whole = 0; bad += Speed(&wood, parts, her, dir);

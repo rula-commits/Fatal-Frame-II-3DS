@@ -127,7 +127,17 @@ enum { GFX_JOIN = 1, /* shapes with nothing changed in between are one draw */
        GFX_LIGHT = 4, /* the shorter lighting program */
        /* for the speed test only: what does the chip's time go to? */
        GFX_NO_DOTS = 8,   /* shapes are worked out, but only a corner is painted */
-       GFX_NO_TEX = 16, GFX_NO_MIST = 32, GFX_NO_BRIGHT = 64, GFX_NO_PEOPLE = 128, GFX_NO_ROOMS = 256 };
+       GFX_NO_TEX = 16, GFX_NO_MIST = 32, GFX_NO_BRIGHT = 64, GFX_NO_PEOPLE = 128, GFX_NO_ROOMS = 256,
+       GFX_NO_ROOM_TEX = 512, /* solid textures of rooms only: those ETC1 could take */
+       /* shadows: outlines not drawn into the map; not laid on the room; laid, but not painted */
+       GFX_NO_CAST = 1024, GFX_NO_LAY = 2048, GFX_NO_LAY_DOTS = 4096,
+       /* the way of tests 41 to 58: whole triangles; the same without reading the outline */
+       GFX_LAY_WHOLE = 8192, GFX_LAY_NO_MAP = 16384 };
+int  GfxWideNow(void); /* what the last picture was drawn with */
+/* For the speed test: when the game's core worked, and for how long the chip drew meanwhile (ms, added up). */
+void  GfxCoreWorked(unsigned long long from, unsigned long long to);
+float GfxChipShared(void);
+float GfxHandOverMs(void); /* of the last picture: from the drawing's end to its copy's */
 void GfxSetFast(int parts);
 int  GfxFast(void);
 extern unsigned g_sent, g_noted, g_tris; /* draws the chip got, draws asked for, triangles; set to none */

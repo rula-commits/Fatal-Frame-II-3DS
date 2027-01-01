@@ -415,3 +415,85 @@ All measured in an emulator.
 - Checked: 140,000 pictures sent again and 5,000 looked up on a full tour, none taken for the same by mistake; folders and files made, written over
   and deleted, and every list compared with a fresh one. Saving through the game's own page could not be tried in the emulator: some of
   its files are missing from the copy used there.
+
+## Test 57: what do textures cost?
+Nothing in the game's picture is changed. Before trying ETC1, a smaller format for textures, the speed test now says how much it could save.
+
+- **The speed test draws the rooms without their solid textures,** the ones ETC1 could take, at 800 and at 400, twice each, in turn with
+  the whole picture. The difference in the chip's time is more than ETC1 can save, since ETC1 still has to be read.
+- It also tries no textures at all, no shadows, no people, and no rooms. It takes about a minute. Results of several places are kept one
+  after another in `speed.txt`, each with the room's number.
+- Without textures as many shapes are joined as with them. In test 50 they were not, which made "no textures" look 0.5 ms dearer.
+- **A correction.** An earlier README said that the test 44 log showed large outdoor places at 15. That log only has the hall with the
+  candles. Outdoors, in the logs of tests 41 and 42, it was 16 to 30, slowest in the largest view.
+
+**Result on a console, hall with the candles, shadows on.** ETC1 could save at most 1.0 ms of 33.4 at 800 and 0.5 of 17.6 at 400, so it is
+not used. A converter exists (`port/etc1_3ds.cpp`, tried by `tools/etc1_test`), but no build has it. Other places were not measured.
+
+- At 800 the chip took 33.4 ms with shadows and 17.0 without (measured once). In test 50 it was 38.9 and 33.8. Not explained yet.
+- At 400 one and the same picture took the chip 17.6 ms at every second step and 24.5 at every step. Perhaps the processor's cores and the
+  chip get in each other's way at the memory; not proven.
+- 27.7 pictures a second at 400 with shadows, as in test 54 (27.4): what tests 55 and 56 won in the emulator does not show in this rate.
+
+## Test 58: what do shadows cost?
+Nothing in the game's picture is changed; the speed test has other parts. It takes about a minute and a half.
+
+- **The two halves of a shadow one by one:** the outline not drawn into the map, the shadow not laid on the room, and laid but not painted.
+- **The same picture at every second, every third, and every step,** and for how much of the chip's time the game's core worked too. If the
+  chip is quicker while the processor rests, they are in each other's way at the memory.
+- The whole picture and the one without shadows three times at 800, as their times varied from test to test.
+- Tried in the emulator's hall, all nineteen parts. It has no real chip times.
+
+**Result on a console, hall with the candles.** Nearly all of it is laying the shadow on the room. Chip time at every second step:
+
+| | 800 | 400 |
+| --- | --- | --- |
+| everything (three times at 800) | 34.5, 34.4, 33.4 | 18.0 |
+| no shadows (three times at 800) | 17.0, 16.9, 16.8 | 9.3 |
+| outlines not drawn into the map | 33.7 | 17.8 |
+| laid, but not painted | 29.4 | not tried |
+| not laid | 16.9 | 9.8 |
+
+- The chip and the processor do slow each other down: the same picture at 400 took 18.0 ms with 2.8 of it beside the game core, and 25.1 with
+  24.8 of it beside.
+- 28.9 pictures a second at 400 with shadows, 29.9 without.
+
+## Test 59: lighter shadows
+- **A shadow is laid only where it can fall.** The pieces of floor and wall under it were drawn again whole: in the hall 117,000 dots at 800,
+  of which the shadow's own square is 20,000. The chip took time for all of them, even with painting shut off. Now each triangle is cut to
+  that square first, on the drawing core (about 1 ms more there in the emulator).
+- A cut piece's depth is not the same to the last bit, so it is brought a little nearer, and the stencil lets each dot be darkened once.
+- **The picture is the same.** On the bench 17 of 576,000 numbers differ, by 2 at most. In the emulator's hall, with the game standing still,
+  shadows on or off changes 314 dots, the old way or the new 17, no more than the candle does.
+- The speed test compares both ways, and tries the old one without reading the outline or the edge, to find why each dot was so dear.
+- It starts "rate free" from the quickest rhythm. Before, it could wait through the whole trial (17 pictures a second in test 58).
+
+**On a console test 59 stopped in step 8 of its speed test** (data abort on core 2, in `C3D_TexBind`): "edge not read" gave texture unit 1 no
+texture, and citro3d looks into what it is given for every unit but 0. The emulator let the read pass. Playing does not get there.
+
+**What it measured before that,** hall with the candles at 800, every second step, twice each: everything 17.3 and 17.2 ms, shadows the old way
+34.1 and 33.0, no shadows 17.1 and 17.0. So shadows cost the chip 0.2 ms where they cost 16.5. That is more than the smaller area alone explains.
+Without reading the outline the old way took 33.3, so reading it was not the reason. AUTO stayed at 800 in the five seconds before the test;
+in tests 57 and 58 it had gone to 400 within two. 400 columns and the free rate were not reached.
+
+## Test 60: the speed test finishes
+- That step is gone; nothing else in the picture changed since test 59.
+- `speed.txt` is written after every step, so that a stop does not take the results with it.
+
+**Result on a console, hall with the candles, every second step:** shadows take the chip 0.2 ms at 800 (the old way 17.1) and 0.4 at 400
+(the old way 8.6). At 400 with shadows the hall runs at 29.8 pictures a second (28.9 in test 58).
+
+**But AUTO got stuck at 800 with 15.6.** The chip takes 17.3 ms there at every second step, which leaves room for every step; at every step
+it then took more than 31, and after some four pictures the rhythm went back, six times in ten seconds. AUTO saw only the 17.3 and never
+tried 400.
+
+## Test 61: a steadier AUTO
+- **A quicker rhythm that does not last counts.** After two in a row at 800, AUTO tries 400, and stays there until the scene changes.
+- In the emulator, with a made-up chip that is slower at every step: test 60 gave 15.5 with six changes in ten seconds, as the console did,
+  and this one 29.4 with none. It settled some three seconds after a scene became heavy, and went back to 800 when it became light.
+- **The speed test measures at every step, whatever it costs,** to find what makes the chip so slow beside a busy processor at 800. What ETC1
+  could save was measured at every second step only (test 57); this time it is asked at every step.
+- The log says why each change of rhythm was made, and how long the copy to the screen's memory took.
+- On the console, in the candle hall: AUTO went to 400 some three seconds after the hall appeared, and held 29.6 to 29.8 pictures a second.
+- At every step at 800 the chip takes 35.5 ms and the game core 38.6 (32.6 at 400), 25.5 pictures a second. Without the rooms 17.6 and 32.8, and 30.0.
+  Without any texture 32.3 and 37.4, and 26.4; ETC1 in rooms could save 1.6 at most. So it is the rooms' dots, not their textures.

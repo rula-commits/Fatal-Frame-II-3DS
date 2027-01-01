@@ -49,10 +49,16 @@ static void onVBlank1(C3D_UNUSED void* unused)
 		frameCounter[1]++;
 }
 
+unsigned long long g_p3d_to; /* when the drawing itself was done */
+static void onDrawn(C3D_UNUSED void* unused) { g_p3d_to = svcGetSystemTick(); }
+
+unsigned long long g_chip_from, g_chip_to; /* the last picture's drawing, system ticks */
+
 static void onQueueFinish(gxCmdQueue_s* queue)
 {
 	if (measureGpuTime)
 	{
+		g_chip_to = svcGetSystemTick();
 		osTickCounterUpdate(&gpuTime);
 		measureGpuTime = false;
 	}
@@ -129,6 +135,7 @@ void C3Di_RenderQueueInit(void)
 	C3D_Context* ctx = C3Di_GetContext();
 
 	C3Di_RenderQueueEnableVBlank();
+	gspSetEventCallback(GSPGPU_EVENT_P3D, onDrawn, NULL, false);
 
 	GX_BindQueue(&ctx->gxQueue);
 	gxCmdQueueSetCallback(&ctx->gxQueue, onQueueFinish, NULL);
@@ -143,6 +150,7 @@ void C3Di_RenderQueueExit(void)
 	C3Di_WaitAndClearQueue(-1);
 	gxCmdQueueSetCallback(&C3Di_GetContext()->gxQueue, NULL, NULL);
 	GX_BindQueue(NULL);
+	gspSetEventCallback(GSPGPU_EVENT_P3D, NULL, NULL, false);
 
 	C3Di_RenderQueueDisableVBlank();
 
@@ -280,6 +288,7 @@ void C3D_FrameEnd(u8 flags)
 	}
 
 	measureGpuTime = true;
+	g_chip_from = svcGetSystemTick();
 	osTickCounterStart(&gpuTime);
 	gxCmdQueueRun(&ctx->gxQueue);
 }

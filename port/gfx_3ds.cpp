@@ -105,6 +105,11 @@ int           g_fast, s_fast;
 constexpr int kRoomIdx = 64 * 1024;
 uint16_t     *s_room_idx[2]; /* the rooms' indices of a picture, one behind the other */
 int           s_room_idx_used;
+/* What a shadow is laid on, cut to its own square: three to a triangle. */
+struct CutVtx { float x, y, z; int8_t n[4]; };
+constexpr int kCut = 6 * 1024;
+CutVtx       *s_cut[2];
+int           s_cut_used, s_casts;
 unsigned      s_sent, s_noted, s_tris; /* draws the chip is given, draws asked for, triangles */
 std::map<unsigned, Static> s_static;
 /* Memory let go of since the last frame was handed over, and before that: the
@@ -512,6 +517,7 @@ extern bool s_shadow_mode;
  * and the matrices' do, and left as they are, the characters come out solid black. */
 void LeaveShadows()
 {
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0xff, 0);
     C3D_TexBind(0, nullptr);
     Use2D();
     s_lights_dirty = true;
@@ -572,7 +578,8 @@ void DrawIndexed(bool cast, const void *v, const void *second, const uint16_t *i
 /* Would Begin3D() change nothing at all? */
 bool Same3D(GfxTex *t, const float *world)
 {
-    if (s_fast & (GFX_NO_TEX | GFX_NO_MIST)) return false; /* measuring */
+    if (s_fast & GFX_NO_MIST) return false; /* measuring */
+    if (s_fast & GFX_NO_TEX) t = nullptr;  /* as Begin3D() does, so that as many are joined */
     const bool depth_write = s_depth_write && (s_next.alpha & 0xcf) != 0x48;
     return s_last.valid && s_mode_3d && !s_shadow_mode && s_first == s_used && s_mode_lit == s_lit &&
            (!s_lit || (!s_lights_dirty && !s_last_world_unset)) && s_last.tex == t &&
@@ -815,6 +822,41 @@ inline uint32_t Morton(uint32_t x, uint32_t y)
  * chip's own memory; then the room's pieces it can reach once more, darkened
  * where the map is covered.  No map of distances: one read a dot.
  * The game itself works out the light, its camera, and the pieces. */
+extern "C" unsigned long long g_chip_from, g_chip_to; /* renderqueue_3ds.c */
+namespace
+{
+/* The last times the game's core worked, written by it, read by the drawing core. */
+struct { u64 from, to; } s_worked[8];
+unsigned s_worked_at;
+uint32_t s_shared; /* system ticks / 64 */
+void     NoteShared()
+{
+    const u64 a = g_chip_from, b = g_chip_to;
+    u64       both = 0;
+    for (const auto &w : s_worked)
+    {
+        const u64 from = w.from > a ? w.from : a, to = w.to < b ? w.to : b;
+        if (to > from) both += to - from;
+    }
+    if (both < (u64)SYSCLOCK_ARM11) __atomic_add_fetch(&s_shared, (uint32_t)(both >> 6), __ATOMIC_RELAXED);
+}
+} // namespace
+void GfxCoreWorked(unsigned long long from, unsigned long long to)
+{
+    auto &w = s_worked[s_worked_at++ % 8];
+    w.to = 0;
+    w.from = from;
+    w.to = to;
+}
+extern "C" unsigned long long g_p3d_to;
+float GfxHandOverMs(void) { return (float)((double)(g_chip_to > g_p3d_to ? g_chip_to - g_p3d_to : 0) * 1000.0 / SYSCLOCK_ARM11); }
+float GfxChipShared(void)
+{
+    static uint32_t was;
+    const uint32_t  now = __atomic_load_n(&s_shared, __ATOMIC_RELAXED), d = now - was;
+    was = now;
+    return (float)(d * 64.0 * 1000.0 / SYSCLOCK_ARM11);
+}
 namespace
 {
 constexpr int     kMap = 128;
@@ -985,6 +1027,8 @@ bool GfxInit(void)
     }
     s_room_idx[0] = (uint16_t *)linearAlloc(kRoomIdx * 2);
     s_room_idx[1] = (uint16_t *)linearAlloc(kRoomIdx * 2);
+    s_cut[0] = (CutVtx *)linearAlloc(kCut * sizeof(CutVtx));
+    s_cut[1] = (CutVtx *)linearAlloc(kCut * sizeof(CutVtx));
     ShadowInit();
     for (int y = 0; y < 8; y++)
     {
@@ -1025,6 +1069,7 @@ void ExecBegin(void *what)
     s_sharp = c.sharp;
     s_fast = c.fast;
     s_room_idx_used = 0;
+    s_cut_used = s_casts = 0;
     s_join.count = nullptr;
     s_buffer = c.buffer;
     s_used = s_first = 0;
@@ -1068,6 +1113,7 @@ void WaitForChip()
     __atomic_add_fetch(&s_chip_wait, waited, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_chip_idle_all, waited, __ATOMIC_RELAXED);
     s_last_chip_ms = C3D_GetDrawingTime();
+    NoteShared();
     s_chip_ms += s_last_chip_ms;
     s_chip_frames++;
     for (void *p : s_retired_before)
@@ -1130,6 +1176,10 @@ void ExecEnd(void *what)
     if (ring_used > 0)
     {
         svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)s_ring[s_buffer], ring_used);
+    }
+    if (s_cut_used > 0)
+    {
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)s_cut[s_buffer], s_cut_used * sizeof(CutVtx));
     }
     if (s_room_idx_used > 0)
     {
@@ -1791,6 +1841,7 @@ void GfxSetLightsStamped(const GfxLights *lights, unsigned stamp)
 void GfxSetDepthWrite(bool write) { if (g_rec) Call(ExecDepthWrite, write); }
 
 void GfxSetFast(int parts) { s_fast_wanted = parts; }
+int  GfxWideNow(void) { return s_wide; }
 int  GfxFast(void) { return s_fast_wanted; }
 
 /* Places for a moving shape, behind the one before, so that the two can be one
@@ -2008,6 +2059,7 @@ namespace
 {
 void ShadowState(GPU_WRITEMASK write, GPU_TESTFUNC depth, bool blend)
 {
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0xff, 0); /* the map has no marks to ask */
     C3D_DepthTest(depth != GPU_ALWAYS, depth, write);
     C3D_AlphaTest(blend, GPU_GREATER, 0);
     if (blend) /* the screen's own opacity stays as it is */
@@ -2087,6 +2139,11 @@ void ExecCast(void *w)
     {
         return;
     }
+    if (s_fast & GFX_NO_CAST)
+    {
+        s_casters++;
+        return;
+    }
     /* The light's camera stays for all of a caster's parts. */
     static bool  had;
     static float was[16];
@@ -2139,6 +2196,79 @@ void ExecShadowLight(void *w)
     memcpy(s_sh_light, c.light, sizeof(s_sh_light));
     s_sh_dark = c.dark;
 }
+/* Only the part of a triangle the shadow can fall on.  The chip's time goes by the dots it is
+ * given, even ones it then drops (test 58: whole floors took 17 ms at 800, without one dot
+ * painted still 12), and a floor's triangles are far larger than a shadow. */
+struct Corner { float p[3], n[3], at[3]; }; /* place, normal; the map's row and column, and the lamp's side */
+int CutBy(Corner *to, const Corner *from, int n, int which, float sign, float limit)
+{
+    int k = 0;
+    for (int i = 0; i < n; i++)
+    {
+        const Corner &a = from[i], &b = from[i + 1 == n ? 0 : i + 1];
+        const float   da = limit - sign * a.at[which], db = limit - sign * b.at[which];
+        if (da >= 0.0f) to[k++] = a;
+        if ((da >= 0.0f) != (db >= 0.0f))
+        {
+            const float *const f = a.p, *const g = b.p, t = da / (da - db);
+            for (int j = 0; j < 9; j++) to[k].p[j] = f[j] + (g[j] - f[j]) * t;
+            k++;
+        }
+    }
+    return k;
+}
+/* How many corners went to out (room for left), or -1: no room. */
+int CutTriangles(CutVtx *out, int left, const GfxStaticVtx *v, const int8_t *nrm, const uint16_t *idx, int count,
+                 const float *mx, const float *my, const float *edge, const float *sun)
+{
+    constexpr float kWide = 1.02f; /* the map's last texel fades out past its edge */
+    int made = 0;
+    for (int i = 0; i + 2 < count; i += 3)
+    {
+        Corner a[10], b[10];
+        bool   turned = true;
+        for (int k = 0; k < 3; k++)
+        {
+            const GfxStaticVtx &q = v[idx[i + k]];
+            const int8_t *const m = nrm + idx[i + k] * 4;
+            Corner &c = a[k];
+            c.p[0] = q.x; c.p[1] = q.y; c.p[2] = q.z;
+            c.at[0] = mx[0] * q.x + mx[1] * q.y + mx[2] * q.z + mx[3];
+            c.at[1] = my[0] * q.x + my[1] * q.y + my[2] * q.z + my[3];
+            c.at[2] = edge[0] * q.x + edge[1] * q.y + edge[2] * q.z + edge[3];
+            for (int j = 0; j < 3; j++) c.n[j] = m[j];
+            /* as the shader has it: turned from the light, and it has a normal at all */
+            if (sun[0] * c.n[0] + sun[1] * c.n[1] + sun[2] * c.n[2] > 0.0f ||
+                c.n[0] * c.n[0] + c.n[1] * c.n[1] + c.n[2] * c.n[2] < 15800.0f) turned = false;
+        }
+        if (turned) continue;
+        int  over[5] = {};
+        for (int k = 0; k < 3; k++)
+        {
+            over[0] += a[k].at[0] > kWide; over[1] += a[k].at[0] < -kWide;
+            over[2] += a[k].at[1] > kWide; over[3] += a[k].at[1] < -kWide;
+            over[4] += a[k].at[2] < 0.0f;
+        }
+        if (over[0] == 3 || over[1] == 3 || over[2] == 3 || over[3] == 3 || over[4] == 3) continue;
+        int     n = 3;
+        Corner *from = a, *to = b;
+        for (int e = 0; e < 5 && n >= 3; e++)
+        {
+            if (over[e] == 0) continue;
+            n = CutBy(to, from, n, e >> 1, e == 4 || (e & 1) ? -1.0f : 1.0f, e == 4 ? 0.0f : kWide);
+            std::swap(from, to);
+        }
+        if (n < 3) continue;
+        if (made + (n - 2) * 3 > left) return -1;
+        for (int k = 1; k + 1 < n; k++)
+            for (const int j : {0, k, k + 1})
+            {
+                const Corner &c = from[j];
+                out[made++] = {c.p[0], c.p[1], c.p[2], {(int8_t)lrintf(c.n[0]), (int8_t)lrintf(c.n[1]), (int8_t)lrintf(c.n[2]), 0}};
+            }
+    }
+    return made;
+}
 struct ShadowCall { unsigned id; int first_vertex, vertex_count, first_index, index_count, has_world; float world[16]; };
 /* Can the shadow fall into this box?  x and y: the map's rows, seen from -1 to 1; edge: below 0 on the lamp's side. */
 bool Falls(const Static::Group &g, const float *x, const float *y, const float *edge)
@@ -2172,19 +2302,29 @@ void ExecShadow(void *w)
     {
         return;
     }
+    const bool whole = (s_fast & GFX_LAY_WHOLE) != 0 || g_shadow_whole || s_cut[s_buffer] == nullptr;
     if (!s_laying)
     {
         s_laying = true;
         Flush();
-        ShadowState(GPU_WRITE_COLOR, GPU_EQUAL, true);
+        /* The cut pieces' depth is not the same to the last bit, so they are brought a
+         * little nearer (below), and the marks keep a dot from being darkened twice where
+         * two surfaces lie that close. */
+        ShadowState(GPU_WRITE_COLOR, whole ? GPU_EQUAL : GPU_GEQUAL, true);
+        if (!whole)
+        {
+            C3D_StencilTest(true, GPU_NOTEQUAL, ++s_casts & 0xff, 0xff, 0xff);
+            C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+        }
+        if (s_fast & GFX_NO_LAY_DOTS) C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, 8, 8);
         C3D_CullFace(PORT_CULL);
         C3D_BindProgram(&s_shadow_program);
         C3D_AttrInfo *attr = C3D_GetAttrInfo();
         AttrInfo_Init(attr);
         AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
         AttrInfo_AddLoader(attr, 1, GPU_BYTE, 4);
-        C3D_TexBind(0, &s_map_tex);
-        C3D_TexBind(1, &s_ramp);
+        C3D_TexBind(0, s_fast & GFX_LAY_NO_MAP ? nullptr : &s_map_tex);
+        C3D_TexBind(1, &s_ramp); /* only unit 0 may be given none: citro3d looks into the others */
         C3D_TexEnv *env = C3D_GetTexEnv(0); /* black, as thick as the map is covered */
         C3D_TexEnvInit(env);
         C3D_TexEnvSrc(env, C3D_RGB, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
@@ -2208,9 +2348,7 @@ void ExecShadow(void *w)
         return;
     }
     s_shadow_pieces++;
-    SendMvp(s_sh_mvp, seen);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_map + 0, 0.5f * m[0], 0.5f * m[4], 0.5f * m[8], 0.5f * m[12] + 0.5f);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_map + 1, 0.5f * m[1], 0.5f * m[5], 0.5f * m[9], 0.5f * m[13] + 0.5f);
+    if (s_fast & GFX_NO_LAY) return;
     static const float kSame[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     const float *a = world != nullptr ? world : kSame;
     float row[4], sun[3];
@@ -2226,16 +2364,49 @@ void ExecShadow(void *w)
         size += sun[i] * sun[i];
     }
     size = size > 1e-12f ? 1.0f / (127.0f * sqrtf(size)) : 0.0f;
+    const float mx[4] = {m[0], m[4], m[8], m[12]}, my[4] = {m[1], m[5], m[9], m[13]};
+    const std::vector<Static::Group> &groups = Groups(*s, base, c.first_index, c.index_count);
+    const int count = (int)groups.size();
+    s_shadow_all += c.index_count / 3;
+    int cut = 0;
+    if (!whole)
+    {
+        CutVtx *const to = s_cut[s_buffer] + s_cut_used;
+        const int     left = kCut - s_cut_used;
+        for (int i = 0; i < count && cut >= 0; i++)
+        {
+            if (!Falls(groups[i], mx, my, row)) continue;
+            const int n = CutTriangles(to + cut, left - cut, s->vertices + base, s->normals + base * 4,
+                                       s->indices + c.first_index + i * kGroup, std::min(kGroup, c.index_count - i * kGroup), mx, my, row, sun);
+            if (n < 0)
+            {
+                static int said;
+                if (said++ < 3) VitaLog("shadow: no room for its pieces");
+                break; /* what fits is laid */
+            }
+            cut += n;
+        }
+        if (cut == 0) return;
+        /* Nearer by three parts in a thousand, and by two of the depth's steps. */
+        for (int i = 0; i < 4; i++) seen[i * 4 + 2] = seen[i * 4 + 2] * 1.003f + seen[i * 4 + 3] * (2.0f / 16777216.0f);
+    }
+    SendMvp(s_sh_mvp, seen);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_map + 0, 0.5f * m[0], 0.5f * m[4], 0.5f * m[8], 0.5f * m[12] + 0.5f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_map + 1, 0.5f * m[1], 0.5f * m[5], 0.5f * m[9], 0.5f * m[13] + 0.5f);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_edge, row[0] / 40.0f, row[1] / 40.0f, row[2] / 40.0f, row[3] / 40.0f);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_sh_sun, sun[0] * size, sun[1] * size, sun[2] * size, s_sh_dark);
     C3D_BufInfo *buf = C3D_GetBufInfo();
     BufInfo_Init(buf);
+    if (!whole)
+    {
+        BufInfo_Add(buf, s_cut[s_buffer] + s_cut_used, sizeof(CutVtx), 2, 0x10);
+        C3D_DrawArrays(GPU_TRIANGLES, 0, cut);
+        s_cut_used += cut;
+        s_shadow_drawn += cut / 3;
+        return;
+    }
     BufInfo_Add(buf, s->vertices + base, sizeof(GfxStaticVtx), 1, 0x0);
     BufInfo_Add(buf, s->normals + base * 4, 4, 1, 0x1);
-    s_shadow_all += c.index_count / 3;
-    const float mx[4] = {m[0], m[4], m[8], m[12]}, my[4] = {m[1], m[5], m[9], m[13]};
-    const std::vector<Static::Group> &groups = Groups(*s, base, c.first_index, c.index_count);
-    const int count = (int)groups.size();
     for (int i = 0; i < count;)
     {
         if (!g_shadow_whole && !Falls(groups[i], mx, my, row)) { i++; continue; }
@@ -2387,6 +2558,7 @@ void GfxNowStaticDraw(GfxTex *t, const float *world, unsigned id, int first_vert
         return;
     }
     if (s_fast & GFX_NO_ROOMS) return;
+    if ((s_fast & GFX_NO_ROOM_TEX) && t != nullptr && t->kind == 0) t = nullptr;
     Static &s = *found_mesh;
     s_noted++;
     uint16_t *const own = s_room_idx[s_buffer];
