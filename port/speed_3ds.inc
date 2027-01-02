@@ -7,15 +7,11 @@ static const int kNow = GFX_JOIN | GFX_LIGHT;
 /* free: 1 at the rate the game chooses; 0 at every second step, so that all are alike; 2 at every third, for more rest;
  * 3 at every step, come what may: the chip is slower beside a busy processor. */
 static const struct { int wide, fast, shadows, core, free; const char *name; } kTrials[] = {
-    {1, kNow, 1, 1, 3, "every step: everything"}, {1, kNow | GFX_NO_TEX, 1, 1, 3, "every step: no textures"},
-    {1, kNow | GFX_NO_ROOM_TEX, 1, 1, 3, "every step: rooms without solid textures"},
-    {1, kNow | GFX_NO_DOTS, 1, 1, 3, "every step: no dots painted"}, {1, kNow, 0, 1, 3, "every step: no shadows"},
-    {1, kNow | GFX_NO_PEOPLE, 0, 1, 3, "every step: no shadows or people"}, {1, kNow | GFX_NO_ROOMS, 0, 1, 3, "every step: no shadows or rooms"},
-    {1, kNow, 1, 1, 3, "every step: everything, again"}, {1, kNow | GFX_NO_TEX, 1, 1, 3, "every step: no textures, again"},
-    {1, kNow | GFX_NO_ROOM_TEX, 1, 1, 3, "every step: rooms without solid textures, again"},
-    {1, kNow, 1, 1, 0, "every second step: everything"},
-    {0, kNow, 1, 1, 3, "every step: everything"}, {0, kNow | GFX_NO_TEX, 1, 1, 3, "every step: no textures"},
-    {0, kNow, 1, 1, 0, "every second step: everything"}};
+    {1, kNow, 1, 1, 3, "every step: everything"}, {1, kNow | GFX_NO_ROOM_TEX, 1, 1, 3, "every step: rooms without solid textures"},
+    {1, kNow, 1, 1, 3, "every step: everything, again"}, {1, kNow | GFX_NO_ROOM_TEX, 1, 1, 3, "every step: rooms without solid textures, again"},
+    {1, kNow, 0, 1, 3, "every step: no shadows"},
+    {0, kNow, 1, 1, 3, "every step: everything"}, {0, kNow | GFX_NO_ROOM_TEX, 1, 1, 3, "every step: rooms without solid textures"},
+    {0, kNow, 0, 1, 3, "every step: no shadows"}};
 static const int kTrialCount = sizeof kTrials / sizeof kTrials[0];
 static struct
 {
@@ -52,7 +48,7 @@ static void TrialStart(void)
     s_trial.at = 0;
     s_trial.on = true;
     s_trial.file = fopen(DATA_DIR "speed.txt", "a") /* one place after another */;
-    const char *head = "speed test, test 61. Times are ms a picture; the limit for 30 pictures is 33.4";
+    const char *head = "speed test, test 65. Times are ms a picture; the limit for 30 pictures is 33.4";
     VitaLog("%s", head);
     if (s_trial.file) fprintf(s_trial.file, "\n%s\n", head);
     char where[96], place[128];
@@ -67,12 +63,12 @@ static void TrialEnd(bool done)
     if (!s_trial.on) return;
     s_trial.on = false;
     const float *const r = s_trial.result;
-    const float full = (r[0] + r[7]) / 2;
-    const float saves[2] = {full - (r[1] + r[8]) / 2, full - (r[2] + r[9]) / 2};
+    const float *const p = s_trial.rate;
+    const float wide = (r[0] + r[2]) / 2;
     if (done) {
         char sum[240];
-        snprintf(sum, sizeof sum, "at every step the chip takes %.1f ms at 800 (%.1f at every second) and %.1f at 400 (%.1f); at 800 no textures would save %.1f, ETC1 in rooms at most %.1f",
-                 (double)full, (double)r[10], (double)r[11], (double)r[13], (double)saves[0], (double)saves[1]);
+        snprintf(sum, sizeof sum, "at every step the chip takes %.1f ms at 800 (%.1f pictures/s) and %.1f at 400 (%.1f); ETC1 in rooms would save at most %.1f and %.1f",
+                 (double)wide, (double)((p[0] + p[2]) / 2), (double)r[5], (double)p[5], (double)(wide - (r[1] + r[3]) / 2), (double)(r[5] - r[6]));
         VitaLog("speed: %s", sum);
         if (s_trial.file) fprintf(s_trial.file, "%s\n", sum);
     }
@@ -84,7 +80,7 @@ static void TrialEnd(bool done)
     ShapeCoreSetOn(1);
     char text[64] = "Speed test stopped";
     if (done)
-        snprintf(text, sizeof text, "Done: full rate %.1f ms (800), %.1f (400)", (double)full, (double)r[11]);
+        snprintf(text, sizeof text, "Done: %.1f ms at 800, %.1f at 400", (double)wide, (double)r[5]);
     PageNote(text);
     s_page_note_until = osGetTime() + 12000;
     VitaLog("speed test: %s", done ? "done" : "stopped");

@@ -59,6 +59,10 @@ SECTIONS
 	/* Where the loader puts the image of the data; port/hi_copy.s moves it up. */
 	. = ALIGN(0x1000);
 	__hi_load_start = .;
+	/* The console starts with [__hi_load_start, ...) as data and what is below write-protected.  The game clears its
+	   PS2 memory from 0x400000 on: one page of code or tables above that, and the app dies as it starts (tests 62
+	   and 63).  Emulators let it pass. */
+	ASSERT(. <= 0x400000, "the code and its tables reach the PS2's addresses: the console would not start this")
 
 	. = 0x02450000;
 	__hi_start = .;

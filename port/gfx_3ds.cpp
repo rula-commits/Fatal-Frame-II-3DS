@@ -2210,9 +2210,15 @@ int CutBy(Corner *to, const Corner *from, int n, int which, float sign, float li
         if (da >= 0.0f) to[k++] = a;
         if ((da >= 0.0f) != (db >= 0.0f))
         {
-            const float *const f = a.p, *const g = b.p, t = da / (da - db);
-            for (int j = 0; j < 9; j++) to[k].p[j] = f[j] + (g[j] - f[j]) * t;
-            k++;
+            float t = da / (da - db);
+            if (!(t >= 0.0f && t <= 1.0f)) t = 0.0f; /* not a number: the chip must never get one */
+            Corner &c = to[k++];
+            for (int j = 0; j < 3; j++)
+            {
+                c.p[j] = a.p[j] + (b.p[j] - a.p[j]) * t;
+                c.n[j] = a.n[j] + (b.n[j] - a.n[j]) * t;
+                c.at[j] = a.at[j] + (b.at[j] - a.at[j]) * t;
+            }
         }
     }
     return k;
@@ -2225,7 +2231,7 @@ int CutTriangles(CutVtx *out, int left, const GfxStaticVtx *v, const int8_t *nrm
     int made = 0;
     for (int i = 0; i + 2 < count; i += 3)
     {
-        Corner a[10], b[10];
+        Corner a[18], b[18]; /* eight at most, if the numbers were exact */
         bool   turned = true;
         for (int k = 0; k < 3; k++)
         {

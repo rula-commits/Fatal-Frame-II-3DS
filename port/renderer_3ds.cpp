@@ -26,7 +26,7 @@
 #include <stddef.h>
 #include <cstring>
 #include <map>
-#include <unordered_map>
+#include "fastmap_3ds.h"
 #include <vector>
 
 extern "C" float PortFillLight(void); /* port/main_3ds.cpp */
@@ -57,14 +57,14 @@ struct Tex0Entry
     Texture *texture;
     int      addr, size;
 };
-std::unordered_map<uint64_t, Texture>   s_textures;  /* by content hash      */
-std::unordered_map<uint64_t, Tex0Entry> s_tex0;      /* by TEX0 register     */
+FastMap<uint64_t, Texture>   s_textures;  /* by content hash      */
+FastMap<uint64_t, Tex0Entry> s_tex0;      /* by TEX0 register     */
 
 struct Resident
 {
     uint32_t vertices, indices, bytes;
 };
-std::unordered_map<unsigned int, Resident> s_resident;
+FastMap<unsigned int, Resident> s_resident;
 unsigned int                               s_next_resident = 1;
 
 VitaFrameCounts    s_frame;

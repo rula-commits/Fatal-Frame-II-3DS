@@ -497,3 +497,58 @@ tried 400.
 - On the console, in the candle hall: AUTO went to 400 some three seconds after the hall appeared, and held 29.6 to 29.8 pictures a second.
 - At every step at 800 the chip takes 35.5 ms and the game core 38.6 (32.6 at 400), 25.5 pictures a second. Without the rooms 17.6 and 32.8, and 30.0.
   Without any texture 32.3 and 37.4, and 26.4; ETC1 in rooms could save 1.6 at most. So it is the rooms' dots, not their textures.
+
+## Test 62: the nearest walls first
+- **Why:** at 800 the rooms take half the chip's time (test 61). One picture of the candle hall, counted dot by dot on a PC: room shapes cover
+  each dot 2.35 times, 1.63 of them painted, for the game draws its rooms in no order.
+- **Options, Hidden walls: Skip.** At 800 columns the solid pieces of a room wait until something else is drawn. Then they go nearest first, one set of lamps
+  after another, roughly by distance and then by texture; see-through pieces follow in their old order. 1.15 layers are painted then.
+- **The chip's early depth test** is on for the solid pieces. A dot turned down by the ordinary depth test costs 85% of a painted one (CitroGX,
+  chapter 8); the early one drops it before its texture is read. CitroGX keeps it off and we had never used it. Emulators do not imitate it, so
+  how it behaves at 800 columns is only seen on a console. It is off until chosen.
+- The same walls in the emulator: no dot differs by more than 7 of 255 with the game frozen (the left half of an 800 picture), and from three more
+  angles at 400 only what moves does.
+- It costs the drawing core 1 to 2 ms, which at 400 columns took 1.5 pictures a second in the emulator. So it is for 800 only.
+- Comparing the lamps with memcmp() cost 2 ms by itself: it goes byte by byte here.
+
+## Test 63: no silent stops, a better report, and a millisecond
+- **Why:** a player's game stopped in chapter 4, in a heavy room, with the filament lit blue for a ghost (issue 1). That place could not be
+  played here, so the cause is not known. Reading the code for anything that stops the game without a word found four kinds, and each now writes
+  "GAME ERROR" to the log and goes on:
+  - the game's own checks (events, doors, ghosts) ended in an empty endless loop (`PrintAssertReal`);
+  - 248 checks in the 3D code left with exit() in the middle of a step, with the other threads at work (`g3ddbgAssert`);
+  - a ghost's script that never asks to wait kept the game for good (`EneAlgCtrl`, `EneBlinkCtrl`): it waits a step after 5,000 orders;
+  - 42 loops that bring an angle back into range never end on an infinite one (`PortAngle`).
+- **stuck.txt lists the game's calls** now, read off its stack. `tools/where.py` with the same build's `ff2_lto.elf` names them. Tried on a build made to
+  hang: it named the function.
+- **Ghosts' grabs with shadows:** ghosts cast none, so only Mio's body and a lamp can go wrong. 6,000 shadows from wild boxes and lamps, endless and broken
+  numbers among them, in an emulator: no stop, and not one unusable number of 7.5 million sent to the chip. The cutting code has a guard more.
+- **The game core: 1.0 ms less a step** in the hall (23.6 to 22.6 in the emulator). The tables for meshes and textures divided to find a box, and this
+  processor has no division (`port/fastmap_3ds.h`); and a record with a shared pointer was copied for every piece of a room.
+- **The build stops when a file does not compile.** Before, the last good copy of that file went in without a word.
+
+## Test 64: the app starts again
+- **Tests 62 and 63 died as they started on a console.** The game clears its PS2 memory from 0x400000 on, and the code with its tables had grown 8 and
+  12 KB past that address. Those pages are write-protected on a console; an emulator lets the write pass. Tests 59 to 61 ended exactly there.
+- **The linker now refuses such a program** (`port/3ds_hi.ld`). It looked at the code only before, not at the tables after it.
+- **SDL is built with SDL_LEAN_AND_MEAN:** its ways to copy pictures, used by nothing here, took most of the 220 KB won. 208 KB are free now.
+- Otherwise the same as test 63.
+- **On a console it starts,** and ran for nearly four minutes in the candle hall. No "GAME ERROR". AUTO went to 400 in three seconds and held 29.4 to 29.9.
+- **The chip's early depth test leaves holes:** black blocks a few dots wide all over the picture, most where two pieces meet. It seems to keep one depth for a
+  whole block, so the second piece in it is turned down. And it won nothing: at every step at 800 the chip took 35.9 ms with it, without it, and sorted only.
+  At 400 sorting saved the chip 1.0 ms and cost the drawing core 2.8. So hidden dots are not what makes 800 slow here.
+- **The millisecond of test 63 did not show on a console:** the game core needs 32.7 ms at 400 at every step, and 32.6 in test 61.
+- **The first outdoor place measured** (test 64, 2 min 40 s): the path at the start of a new game, area 65, room file ry13. At 400 columns 29.9 pictures a
+  second standing still, chip 23.1 ms, and 27.8 to 28.6 while walking, chip 26 to 27. At every step at 800 the chip takes 41.6 ms: 23.3 pictures.
+  AUTO went to 400 about a second and a half after the place appeared. No "GAME ERROR".
+- **ETC1 would win nothing there:** without the rooms' solid textures the chip took 42.6 ms, and 41.6 with them. Most textures of that place are see-through,
+  25 solid and 45 not. In the hall it was 1.6 to 2.9 of 36. So it is not built.
+- Skipping hidden walls won nothing there at 800 either (41.6 and 41.6). At 400 it took the chip from 23.6 to 19.7, with the holes, and the rate stayed at 30.
+
+## Test 65: Hidden walls out again
+- The option, the sorting, and the early depth test are gone. The guards of test 63 stay.
+- The Speed Test is shorter: half a minute, at every step at 800 and 400, with what ETC1 in rooms could save at most. For rooms not measured yet.
+- **Random play in the emulator** (eight runs, about 35 minutes; a script walks, searches, aims, takes photos and changes the options). The game data there has
+  gaps, so only the hall, its stairs and the corridor above could be played, without a hostile ghost. Every stop or error found came from a file missing there.
+- **Found by it, not changed yet:** a music or voice file that cannot be read stops the game for good. Its header is then empty, and `StreamStart`
+  (`iop_stream.c`) asks for memory of size 0 again and again. A damaged IMG_BD.BIN would do this; the 18 stereo music headers looked at are all the same size, so good data should not.

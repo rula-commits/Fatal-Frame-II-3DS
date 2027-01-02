@@ -5,7 +5,7 @@ It is a fan project, made for use with your own disc. **No game data is included
 
 **Status: early test version.** The game has been played on a real console from the start into chapter 2, with a
 ghost fight. Nobody has finished it on a console yet. Expect glitches and crashes, and save often.
-The newest build, test 61, has run on a console for two and a half minutes, in one hall. Longer play has not been tried with it. Test 60, one step earlier, ran for four minutes in the same hall.
+The newest build, test 65, has run in an emulator but not on a console yet. Test 64, the same but for one option that is gone, has run on a console for six and a half minutes, in one hall and on the path outdoors where the game begins. Tests 62 and 63 do not start on a console. Test 60, one step earlier, ran for four minutes in the same hall.
 
 ## What works
 - The game on the top screen, and a drawn menu with the floor map on the bottom screen

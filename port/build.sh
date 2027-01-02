@@ -20,8 +20,10 @@ case "\$f" in
   */ingame/menu/*|*/ingame/clear/*|*/album/*|*/outgame/*|*/save_load/*|*/system/mc/*|*/miopan/io/*|*/miopan/save/*|*/libmc.cpp) more=-Os ;;
   *) more= ;;
 esac
+rm -f "\$o" # an old file must not be linked in place of one that failed
 arm-none-eabi-g++ @$O/flags.rsp \$more -x c++ -c "\$f" -o "\$o" 2>"\$o.log" && rm "\$o.log"
 EOC
 chmod +x $O/cc1.sh
 xargs -a $O/files.txt -P"${JOBS:-2}" -n1 $O/cc1.sh
 echo "objects $(ls $O/*.o | wc -l) of $(wc -l < $O/files.txt), failed $(ls $O/*.log 2>/dev/null | wc -l)"
+if ls $O/*.o.log >/dev/null 2>&1; then grep -h "error:" $O/*.o.log; exit 1; fi

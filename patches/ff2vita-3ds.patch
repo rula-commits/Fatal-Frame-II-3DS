@@ -295,6 +295,246 @@ index 0692179..78631da 100644
  
  /* What the null renderer saw during one game tick. */
  struct VitaFrameCounts
+diff --git a/zero_rom/zero2np/src/common/utility2.c b/zero_rom/zero2np/src/common/utility2.c
+index e6b18dc..0a1c429 100644
+--- a/zero_rom/zero2np/src/common/utility2.c
++++ b/zero_rom/zero2np/src/common/utility2.c
+@@ -84,6 +84,7 @@ float GetClampValF(float val, float upper, float lower)
+ // ──────────────────────────────────────────────────────────────────────
+ // Statics.
+ 
++extern "C" void PortGameError(const char *text); /* port/main_3ds.cpp */
+ static void (*print_warning_func)(char *);  // sdata 3f48d0 : non-fatal report hook
+ static void (*print_assert_func)(char *);    // sdata 3f48d4 : assert report hook
+ static char g_cComment[300];                 // bss   4bc658 : assembled banner
+@@ -156,11 +157,8 @@ void PrintAssertReal(const char *str, ...)
+ 
+     if (print_assert_func == (void (*)(char *))nullptr)
+     {
+-        printf("<<assert>>\n");
+-        printf("%s\n", buf);
+-        for (;;)
+-        {
+-        }
++        PortGameError(buf); /* the PS2 stops here for good, with nothing on the screen */
++        return;
+     }
+ 
+     (*print_assert_func)(buf);
+diff --git a/zero_rom/zero2np/src/graphics/effect/effect_butterfly.c b/zero_rom/zero2np/src/graphics/effect/effect_butterfly.c
+index bf5db5e..2bf2c49 100644
+--- a/zero_rom/zero2np/src/graphics/effect/effect_butterfly.c
++++ b/zero_rom/zero2np/src/graphics/effect/effect_butterfly.c
+@@ -32,6 +32,8 @@
+ #include "../../common/utility.h"               /* GetTrgtRotType2 / GetDistV2 */
+ #include "../../sdk/libvu0.h"
+ 
++extern "C" int PortAngle(float *a); /* always 1; an endless angle becomes 0, or its loop never ends */
++
+ /* The butterfly model and animation, by mmanage id. */
+ #define BUTTERFLY_MODEL_NO      5
+ #define BUTTERFLY_ANIM_NO       8
+@@ -378,19 +380,19 @@ static int EffectButterflyUpdateTypeDefault(BUTTERFLY_DISP *pButterfly)
+     GetTrgtRotType2(pButterfly->OldPosition, pButterfly->Position,
+                     pButterfly->Rot, 3);                        /* 438 */
+ 
+-    while (pButterfly->Rot[0] < -3.1415925f)                    /* 439 */
++    while (PortAngle(&pButterfly->Rot[0]) && pButterfly->Rot[0] < -3.1415925f)                    /* 439 */
+     {
+         pButterfly->Rot[0] += 6.283185f;
+     }
+-    while (pButterfly->Rot[0] >= 3.1415925f)                    /* 440 */
++    while (PortAngle(&pButterfly->Rot[0]) && pButterfly->Rot[0] >= 3.1415925f)                    /* 440 */
+     {
+         pButterfly->Rot[0] -= 6.283185f;
+     }
+-    while (pButterfly->Rot[1] < -3.1415925f)                    /* 441 */
++    while (PortAngle(&pButterfly->Rot[1]) && pButterfly->Rot[1] < -3.1415925f)                    /* 441 */
+     {
+         pButterfly->Rot[1] += 6.283185f;
+     }
+-    while (pButterfly->Rot[1] >= 3.1415925f)                    /* 442 */
++    while (PortAngle(&pButterfly->Rot[1]) && pButterfly->Rot[1] >= 3.1415925f)                    /* 442 */
+     {
+         pButterfly->Rot[1] -= 6.283185f;
+     }
+@@ -521,19 +523,19 @@ static int EffectButterflyUpdateTypeMoveToTarget(BUTTERFLY_DISP *pButterfly)
+     GetTrgtRotType2(pButterfly->OldPosition, pButterfly->Position,
+                     pButterfly->Rot, 3);                        /* 553 */
+ 
+-    while (pButterfly->Rot[0] < -3.1415925f)                    /* 558 */
++    while (PortAngle(&pButterfly->Rot[0]) && pButterfly->Rot[0] < -3.1415925f)                    /* 558 */
+     {
+         pButterfly->Rot[0] += 6.283185f;
+     }
+-    while (pButterfly->Rot[0] >= 3.1415925f)                    /* 562 */
++    while (PortAngle(&pButterfly->Rot[0]) && pButterfly->Rot[0] >= 3.1415925f)                    /* 562 */
+     {
+         pButterfly->Rot[0] -= 6.283185f;
+     }
+-    while (pButterfly->Rot[1] < -3.1415925f)                    /* 563 */
++    while (PortAngle(&pButterfly->Rot[1]) && pButterfly->Rot[1] < -3.1415925f)                    /* 563 */
+     {
+         pButterfly->Rot[1] += 6.283185f;
+     }
+-    while (pButterfly->Rot[1] >= 3.1415925f)                    /* 564 */
++    while (PortAngle(&pButterfly->Rot[1]) && pButterfly->Rot[1] >= 3.1415925f)                    /* 564 */
+     {
+         pButterfly->Rot[1] -= 6.283185f;
+     }
+diff --git a/zero_rom/zero2np/src/graphics/effect/effect_ene.c b/zero_rom/zero2np/src/graphics/effect/effect_ene.c
+index 931ea1a..4e754c0 100644
+--- a/zero_rom/zero2np/src/graphics/effect/effect_ene.c
++++ b/zero_rom/zero2np/src/graphics/effect/effect_ene.c
+@@ -80,6 +80,8 @@
+ #include "../../miopan/rendering/miopan_renderer.h"
+ #include "../../sdk/libvu0.h"
+ 
++extern "C" int PortAngle(float *a); /* always 1; an endless angle becomes 0, or its loop never ends */
++
+ /* The ROM's own pi, one ulp below 3.1415927 -- EE GCC truncated the literal,
+  * so the .lit4 at 0x3edac4 is 3.1415925f.  Same value scene.c and
+  * zero2_util.c carry.  See [[ee-gcc-truncates-float-literals]]. */
+@@ -1015,10 +1017,10 @@ static void SetEneDmgEffect2_Sub2(NEW_PERTICLE *np, float *bpos1, float *bpos2,
+        and never read -- the frame stored below faces the camera instead. */
+     GetTrgtRot(np->oposp[tbl[1]], np->npos, rot, 3);            /* 864 */
+ 
+-    while (rot[0] <  -EFE_PI) { rot[0] += 6.28318501f; }        /* 866 */
+-    while (rot[0] >=  EFE_PI) { rot[0] -= 6.28318501f; }        /* 867 */
+-    while (rot[1] <  -EFE_PI) { rot[1] += 6.28318501f; }        /* 868 */
+-    while (rot[1] >=  EFE_PI) { rot[1] -= 6.28318501f; }        /* 869 */
++    while (PortAngle(&rot[0]) && rot[0] <  -EFE_PI) { rot[0] += 6.28318501f; }        /* 866 */
++    while (PortAngle(&rot[0]) && rot[0] >=  EFE_PI) { rot[0] -= 6.28318501f; }        /* 867 */
++    while (PortAngle(&rot[1]) && rot[1] <  -EFE_PI) { rot[1] += 6.28318501f; }        /* 868 */
++    while (PortAngle(&rot[1]) && rot[1] >=  EFE_PI) { rot[1] -= 6.28318501f; }        /* 869 */
+ 
+     GetTrgtRot(cam_pos, pCam->vTarget, rottt, 3);               /* 871 */
+ 
+@@ -1091,8 +1093,8 @@ static void SetEneDmgEffect2_Sub2(NEW_PERTICLE *np, float *bpos1, float *bpos2,
+ 
+     rot_z = np->rot + np->rotp * np->x * 135.0f / (r1l + r2l);  /* 928 */
+ 
+-    while (rot_z < -EFE_PI) { rot_z += 6.28318501f; }           /* 929 */
+-    while (rot_z >  EFE_PI) { rot_z -= 6.28318501f; }           /* 930 */
++    while (PortAngle(&rot_z) && rot_z < -EFE_PI) { rot_z += 6.28318501f; }           /* 929 */
++    while (PortAngle(&rot_z) && rot_z >  EFE_PI) { rot_z -= 6.28318501f; }           /* 930 */
+ 
+     sceVu0UnitMatrix(wlm);                                      /* 931 */
+     sceVu0RotMatrixZ(wlm, wlm, rot_z);                          /* 932 */
+@@ -1316,8 +1318,8 @@ void SetEneDmgEffect2_Sub(void)
+ 
+             rot_z = np->rot + np->rotp * np->x * 135.0f / (r1l + r2l); /* 1092 */
+ 
+-            while (rot_z < -EFE_PI) { rot_z += 6.28318501f; }   /* 1093 */
+-            while (rot_z >  EFE_PI) { rot_z -= 6.28318501f; }   /* 1094 */
++            while (PortAngle(&rot_z) && rot_z < -EFE_PI) { rot_z += 6.28318501f; }   /* 1093 */
++            while (PortAngle(&rot_z) && rot_z >  EFE_PI) { rot_z -= 6.28318501f; }   /* 1094 */
+ 
+             sceVu0UnitMatrix(wlm);                              /* 1095 */
+             sceVu0RotMatrixZ(wlm, wlm, rot_z);                  /* 1096 */
+@@ -2754,12 +2756,12 @@ static int EneDmgParticleSuctionOne(ENEDMG_PARTICLE_ONE *pParticle,
+ 
+     pParticle->rrot += pParticle->rot_spd * RotRate * 135.0f / 5.0f / Length;  /* 2445 */
+ 
+-    while (pParticle->rrot < -EFE_PI)                           /* 2446 */
++    while (PortAngle(&pParticle->rrot) && pParticle->rrot < -EFE_PI)                           /* 2446 */
+     {
+         pParticle->rrot += 6.28318501f;                         /* 2447 */
+     }
+ 
+-    while (pParticle->rrot > EFE_PI)                            /* 2449 */
++    while (PortAngle(&pParticle->rrot) && pParticle->rrot > EFE_PI)                            /* 2449 */
+     {
+         pParticle->rrot -= 6.28318501f;                         /* 2450 */
+     }
+@@ -2886,10 +2888,10 @@ static int EneDmgParticleSuctionTail(ENEDMG_P_TAIL_WRK *pEneDmgTail,
+     /* Dead: rot is written here, wrapped four times, and never read. */
+     GetTrgtRot(pEneDmgTail->OldPos[tbl[1]], pParticle->Center, rot, 3); /* 2547 */
+ 
+-    while (rot[0] <  -EFE_PI) { rot[0] += 6.28318501f; }        /* 2548 */
+-    while (rot[0] >=  EFE_PI) { rot[0] -= 6.28318501f; }        /* 2549 */
+-    while (rot[1] <  -EFE_PI) { rot[1] += 6.28318501f; }        /* 2550 */
+-    while (rot[1] >=  EFE_PI) { rot[1] -= 6.28318501f; }        /* 2551 */
++    while (PortAngle(&rot[0]) && rot[0] <  -EFE_PI) { rot[0] += 6.28318501f; }        /* 2548 */
++    while (PortAngle(&rot[0]) && rot[0] >=  EFE_PI) { rot[0] -= 6.28318501f; }        /* 2549 */
++    while (PortAngle(&rot[1]) && rot[1] <  -EFE_PI) { rot[1] += 6.28318501f; }        /* 2550 */
++    while (PortAngle(&rot[1]) && rot[1] >=  EFE_PI) { rot[1] -= 6.28318501f; }        /* 2551 */
+ 
+     GetTrgtRot(cam_pos, pCam->vTarget, rottt, 3);               /* 2553 */
+ 
+@@ -3315,11 +3317,11 @@ static void EneDmgLargeHitCtrlMain(void)
+ 
+         Rot = EneDmgLargeHitCtrl.Work[i].RotVal * t;            /* 2811 */
+ 
+-        while (Rot > EFE_PI)
++        while (PortAngle(&Rot) && Rot > EFE_PI)
+         {
+             Rot -= EFE_PI * 2.0f;
+         }
+-        while (Rot < -EFE_PI)                                   /* 2812 */
++        while (PortAngle(&Rot) && Rot < -EFE_PI)                                   /* 2812 */
+         {
+             Rot += EFE_PI * 2.0f;
+         }
+diff --git a/zero_rom/zero2np/src/graphics/effect/effect_obj.c b/zero_rom/zero2np/src/graphics/effect/effect_obj.c
+index 17383dd..0755516 100644
+--- a/zero_rom/zero2np/src/graphics/effect/effect_obj.c
++++ b/zero_rom/zero2np/src/graphics/effect/effect_obj.c
+@@ -68,6 +68,8 @@
+ #include "../../miopan/rendering/miopan_renderer.h"
+ #include "../../sdk/libvu0.h"
+ 
++extern "C" int PortAngle(float *a); /* always 1; an endless angle becomes 0, or its loop never ends */
++
+ /* ==========================================================================
+  *  Live state
+  * ======================================================================== */
+@@ -2282,8 +2284,8 @@ int GetCornHitCheck2(float *bpos, float power, float *rrate, float *lrate)
+     rot_x = 0.0f;                                               /* 1981 */
+     rot_y = 0.0f;
+ 
+-    while (rot_y < -3.1415925f) { rot_y += 6.28318501f; }       /* 1988 */
+-    while (rot_y >= 3.1415925f) { rot_y -= 6.28318501f; }       /* 1989 */
++    while (PortAngle(&rot_y) && rot_y < -3.1415925f) { rot_y += 6.28318501f; }       /* 1988 */
++    while (PortAngle(&rot_y) && rot_y >= 3.1415925f) { rot_y -= 6.28318501f; }       /* 1989 */
+ 
+     sceVu0UnitMatrix(wlm1);                                     /* 1992 */
+     sceVu0RotMatrixX(wlm1, wlm1, rot_x);                        /* 1993 */
+@@ -2402,15 +2404,15 @@ void SetRenzFlare(EFFECT_CONT *ec)
+ 
+     /* Bring both angles positive, then within 180 degrees of each other, so the
+      * difference below is the real one and not a wrap. */
+-    while (t1rot_x < 0.0f)             { t1rot_x += 360.0f; }    /* 2077 */
+-    while (t2rot_x < 0.0f)             { t2rot_x += 360.0f; }    /* 2078 */
+-    while (t1rot_x + 180.0f < t2rot_x) { t1rot_x += 360.0f; }    /* 2079 */
+-    while (t2rot_x + 180.0f < t1rot_x) { t2rot_x += 360.0f; }    /* 2080 */
++    while (PortAngle(&t1rot_x) && t1rot_x < 0.0f)             { t1rot_x += 360.0f; }    /* 2077 */
++    while (PortAngle(&t2rot_x) && t2rot_x < 0.0f)             { t2rot_x += 360.0f; }    /* 2078 */
++    while (PortAngle(&t1rot_x) && PortAngle(&t2rot_x) && t1rot_x + 180.0f < t2rot_x) { t1rot_x += 360.0f; }    /* 2079 */
++    while (PortAngle(&t2rot_x) && PortAngle(&t1rot_x) && t2rot_x + 180.0f < t1rot_x) { t2rot_x += 360.0f; }    /* 2080 */
+ 
+-    while (t1rot_y < 0.0f)             { t1rot_y += 360.0f; }    /* 2081 */
+-    while (t2rot_y < 0.0f)             { t2rot_y += 360.0f; }    /* 2082 */
+-    while (t1rot_y + 180.0f < t2rot_y) { t1rot_y += 360.0f; }    /* 2083 */
+-    while (t2rot_y + 180.0f < t1rot_y) { t2rot_y += 360.0f; }    /* 2084 */
++    while (PortAngle(&t1rot_y) && t1rot_y < 0.0f)             { t1rot_y += 360.0f; }    /* 2081 */
++    while (PortAngle(&t2rot_y) && t2rot_y < 0.0f)             { t2rot_y += 360.0f; }    /* 2082 */
++    while (PortAngle(&t1rot_y) && PortAngle(&t2rot_y) && t1rot_y + 180.0f < t2rot_y) { t1rot_y += 360.0f; }    /* 2083 */
++    while (PortAngle(&t2rot_y) && PortAngle(&t1rot_y) && t2rot_y + 180.0f < t1rot_y) { t2rot_y += 360.0f; }    /* 2084 */
+ 
+     if (fabs(t1rot_x - t2rot_x) < 60.0)                         /* 2086 */
+     {
+@@ -3300,8 +3302,8 @@ static float EffectLightComeInCalcAlphaRateCamDir(void *pSgdTop)
+         Vector2Rot(rCamDir, &CamRotX, &CamRotY);                /* 2402 */
+         EffectLightComeInMatrix2Rot( (((SGDFILEHEADER *)pSgdTop)->pCoord->matLocalWorld), &LightRotX, &LightRotY); /* 2403 */
+ 
+-        while (CamRotY < 0.0f)   { CamRotY   += 6.28318501f; }  /* 2404 */
+-        while (LightRotY < 0.0f) { LightRotY += 6.28318501f; }  /* 2405 */
++        while (PortAngle(&CamRotY) && CamRotY < 0.0f)   { CamRotY   += 6.28318501f; }  /* 2404 */
++        while (PortAngle(&LightRotY) && LightRotY < 0.0f) { LightRotY += 6.28318501f; }  /* 2405 */
+ 
+         AlphaRate = (float)fabs((double)(CamRotY - LightRotY)); /* 2407 */
+ 
 diff --git a/zero_rom/zero2np/src/graphics/effect/effect_oth.c b/zero_rom/zero2np/src/graphics/effect/effect_oth.c
 index df346d4..110439a 100644
 --- a/zero_rom/zero2np/src/graphics/effect/effect_oth.c
@@ -400,11 +640,71 @@ index df346d4..110439a 100644
          return num;
      }
  #endif
+diff --git a/zero_rom/zero2np/src/graphics/effect/effect_rdr.c b/zero_rom/zero2np/src/graphics/effect/effect_rdr.c
+index e741d28..70d317c 100644
+--- a/zero_rom/zero2np/src/graphics/effect/effect_rdr.c
++++ b/zero_rom/zero2np/src/graphics/effect/effect_rdr.c
+@@ -28,6 +28,8 @@
+ #include "../graph3d/g3dxVu0.h"                 /* g3dxVu0CopyVector */
+ #include "../../sdk/libvu0.h"
+ 
++extern "C" int PortAngle(float *a); /* always 1; an endless angle becomes 0, or its loop never ends */
++
+ /* Both tables are plain file-scope objects in the ROM, not statics -- the
+  * global constructor the object file carries is keyed to burn_fire. */
+ fixed_array<BURN_FIRE, 30>  burn_fire;                          /* data 2fc740 */
+@@ -329,11 +331,11 @@ void SetRDPFireMove(float *pos, float *rot, int furn_id)
+     pfire_rsv[ret].RotY    = RotY;
+     pfire_rsv[ret].WavePos = RotY;
+ 
+-    while (pfire_rsv[ret].RotY > 3.1415925f)                        /* 260 */
++    while (PortAngle(&pfire_rsv[ret].RotY) && pfire_rsv[ret].RotY > 3.1415925f)                        /* 260 */
+     {
+         pfire_rsv[ret].RotY -= 6.283185f;
+     }
+-    while (pfire_rsv[ret].RotY < -3.1415925f)                       /* 261 */
++    while (PortAngle(&pfire_rsv[ret].RotY) && pfire_rsv[ret].RotY < -3.1415925f)                       /* 261 */
+     {
+         pfire_rsv[ret].RotY += 6.283185f;
+     }
 diff --git a/zero_rom/zero2np/src/graphics/effect/effect_scr.c b/zero_rom/zero2np/src/graphics/effect/effect_scr.c
-index c36e494..193d20d 100644
+index c36e494..cf695d9 100644
 --- a/zero_rom/zero2np/src/graphics/effect/effect_scr.c
 +++ b/zero_rom/zero2np/src/graphics/effect/effect_scr.c
-@@ -2507,26 +2507,26 @@ void SubDither3(int type, float alp, float spd, u_char alpmx, u_char colmx)
+@@ -50,6 +50,8 @@
+ #include "../../system/os/eecdvd.h"      /* LoadReq / IsLoadEnd */
+ #include "../../system/os/system.h"      /* sys_wrk */
+ 
++extern "C" int PortAngle(float *a); /* always 1; an endless angle becomes 0, or its loop never ends */
++
+ /* --------------------------------------------------------------------------
+  *  PORT-ONLY.  Grow a whole-screen filter's rectangle to the real window.
+  *
+@@ -2452,19 +2454,19 @@ void SubDither3(int type, float alp, float spd, u_char alpmx, u_char colmx)
+     {
+         cx = (cx + mvx) - (float)((int)((cx + mvx) * 0.0078125f) << 7);
+         cy = (cy + mvy) - (float)((int)((cy + mvy) * 0.0078125f) << 7);
+-        while (cx > 128.0f)
++        while (PortAngle(&cx) && cx > 128.0f)
+         {
+             cx -= 128.0f;
+         }
+-        while (cx < 0.0f)
++        while (PortAngle(&cx) && cx < 0.0f)
+         {
+             cx += 128.0f;
+         }
+-        while (cy > 128.0f)
++        while (PortAngle(&cy) && cy > 128.0f)
+         {
+             cy -= 128.0f;
+         }
+-        while (cy < 0.0f)
++        while (PortAngle(&cy) && cy < 0.0f)
+         {
+             cy += 128.0f;
+         }
+@@ -2507,26 +2509,26 @@ void SubDither3(int type, float alp, float spd, u_char alpmx, u_char colmx)
         MioPan_Rand() or every later draw from that stream moves. */
      MioPan_RendererFilmGrainBegin(alpmx, colmx);
  
@@ -443,7 +743,7 @@ index c36e494..193d20d 100644
      fa = sinf(((cnf + 240.0f) * 3.1415925f) / 180.0f) * alp + alp;
      ds.alp = (u_char)(u_int)fa;
      DispSprD2(&ds);
-@@ -2595,6 +2595,8 @@ void SetDither3(EFFECT_CONT *ec)                            /* ROM 2212..2243 */
+@@ -2595,6 +2597,8 @@ void SetDither3(EFFECT_CONT *ec)                            /* ROM 2212..2243 */
  
  /* The type-8 variant: no finder freeze, doubled parallax, swapped axes.
   *                                                            ROM ~2255..2333 */
@@ -452,7 +752,7 @@ index c36e494..193d20d 100644
  static void SubDither4(float alp, float spd, int alpmx, int colmx)
  {
      static float old_cam_i[4];                              /* data 2fd550 */
-@@ -2700,26 +2702,26 @@ static void SubDither4(float alp, float spd, int alpmx, int colmx)
+@@ -2700,26 +2704,26 @@ static void SubDither4(float alp, float spd, int alpmx, int colmx)
         MioPan_Rand() or every later draw from that stream moves. */
      MioPan_RendererFilmGrainBegin(alpmx, colmx);
  
@@ -491,7 +791,7 @@ index c36e494..193d20d 100644
      fa = sinf(((cnf + 240.0f) * 3.1415925f) / 180.0f) * alp + alp;
      ds.alp = (u_char)(u_int)fa;
      DispSprD2(&ds);
-@@ -2749,8 +2751,8 @@ void SubFadeFrame(u_char alp, u_int pri)
+@@ -2749,8 +2753,8 @@ void SubFadeFrame(u_char alp, u_int pri)
      CopySprDToSpr2(&ds, &sd);
      ds.u1 = 0;
      ds.v1 = 0;
@@ -502,7 +802,7 @@ index c36e494..193d20d 100644
      ds.tex0 = effdat[0x4a].tex0;
      ds.alp = alp;
      DispSprD2(&ds);
-@@ -3068,6 +3070,13 @@ void ScreenSaverDraw(void)                                  /* ROM ~2770..2812 *
+@@ -3068,6 +3072,13 @@ void ScreenSaverDraw(void)                                  /* ROM ~2770..2812 *
  /* Moved here from effect.c: effect_scr.o's own last export (0x165108).  The
   * option screen's brightness slider, applied as a whole-frame add or
   * subtract every frame.                                      ROM 2821..2838 */
@@ -516,7 +816,7 @@ index c36e494..193d20d 100644
  void BrightnessAdjustmentFilterDraw(void)
  {
      DISP_SQAR DispSqar;
-@@ -3090,5 +3099,8 @@ void BrightnessAdjustmentFilterDraw(void)
+@@ -3090,5 +3101,8 @@ void BrightnessAdjustmentFilterDraw(void)
          DispSqar.alpha = (u_char)(BrightnessFilterAlpha * 2 - 1);
          DispSqar.alphar = 0x49;
      }
@@ -525,6 +825,38 @@ index c36e494..193d20d 100644
 +#endif
      DispSqrD(&DispSqar);
  }
+diff --git a/zero_rom/zero2np/src/graphics/graph3d/g3dDebug.c b/zero_rom/zero2np/src/graphics/graph3d/g3dDebug.c
+index 8d5972e..d0527ef 100644
+--- a/zero_rom/zero2np/src/graphics/graph3d/g3dDebug.c
++++ b/zero_rom/zero2np/src/graphics/graph3d/g3dDebug.c
+@@ -61,6 +61,9 @@ static void _strcatf(char *strDest, const char *pStr, ...)
+  *  line info (or just the message if no line info was set), print it to both
+  *  the screen console and the host, then spin forever.
+  * ------------------------------------------------------------------------ */
++#ifdef __3DS__
++extern "C" void PortGameError(const char *text); /* port/main_3ds.cpp */
++#endif
+ static void _Assert(char *pStr)
+ {
+     char str[2048];
+@@ -81,9 +84,17 @@ static void _Assert(char *pStr)
+     _strcatf(str, "=============================================\n");
+     _strcatf(str, "==== p r o g r a m   f o r c e   e x i t ====\n");
+     _strcatf(str, "=============================================\n");
++#ifdef __3DS__
++    /* PORT: to leave from the middle of a step, with the other threads at work, hangs the console.
++     * Say what and where, and go on. */
++    snprintf(str, sizeof(str), "%s(%d) %s: \"%s\" %s", s_LineInfo.pFileName ? s_LineInfo.pFileName : "?", s_LineInfo.iLine,
++             s_LineInfo.pFunctionName ? s_LineInfo.pFunctionName : "?", s_LineInfo.pExpression ? s_LineInfo.pExpression : "?", pStr);
++    PortGameError(str);
++#else
+     g3ddbgPrintConsole(str);
+     g3ddbgPrintf("%s", str);
+     exit(-1);
++#endif
+ }
+ 
+ /* --------------------------------------------------------------------------
 diff --git a/zero_rom/zero2np/src/graphics/graph3d/gra3dBoundingBox.c b/zero_rom/zero2np/src/graphics/graph3d/gra3dBoundingBox.c
 index 14dc278..3883a93 100644
 --- a/zero_rom/zero2np/src/graphics/graph3d/gra3dBoundingBox.c
@@ -1935,6 +2267,61 @@ index b10fed0..37eb880 100644
          }
  
          gra3dLightEnablePop();                                          /* 2398 */
+diff --git a/zero_rom/zero2np/src/ingame/enemy/enemy_act.c b/zero_rom/zero2np/src/ingame/enemy/enemy_act.c
+index 988f37c..4ff0e9c 100644
+--- a/zero_rom/zero2np/src/ingame/enemy/enemy_act.c
++++ b/zero_rom/zero2np/src/ingame/enemy/enemy_act.c
+@@ -97,6 +97,10 @@
+ #include "../plyr/unit_ctl.h"                   /* ReqEneStop / RotRngChk      */
+ #include "../../graphics/graph3d/g3dxVu0.h" /* g3dxVu0CopyVector */
+ 
++/* A script that never asks to wait would hold the game for good: after this many orders in one step it waits one. */
++#define PORT_ORDERS 5000
++extern "C" void PortScriptStopped(int ghost, int order, int blink); /* port/main_3ds.cpp */
++
+ /* Debug switch, 0xff in the shipped image.  Defined here in the ROM and read
+  * by nothing in it -- the debug menu that used it is not in this build. */
+ int debug_alg = 0xff;                                   /* sdata 3f0200 */
+@@ -301,6 +305,7 @@ void EneAlgCtrl(ENE_WRK *ew)                                            /* 474 *
+     {
+         alg->wait_time -= ew->reso;                                     /* 480 */
+ 
++        int orders = 0;
+         if (alg->wait_time <= 0.0f)                                     /* 482 */
+         {
+             do
+@@ -335,6 +340,11 @@ void EneAlgCtrl(ENE_WRK *ew)                                            /* 474 *
+                     alg->wait_time = 0.0f;                              /* 507 */
+                     break;
+                 }
++                if (++orders > PORT_ORDERS)
++                {
++                    PortScriptStopped(alg->idx, alg->job_no, 0);
++                    alg->wait_time = 1.0f;
++                }
+             } while (alg->wait_time <= 0.0f);
+         }
+     }
+@@ -350,6 +360,7 @@ void EneBlinkCtrl(ENE_WRK *ew)                                          /* 516 *
+     {
+         alg->bwait_time -= ew->reso;                                    /* 523 */
+ 
++        int orders = 0;
+         if (alg->bwait_time <= 0.0f)                                    /* 525 */
+         {
+             do
+@@ -367,6 +378,11 @@ void EneBlinkCtrl(ENE_WRK *ew)                                          /* 516 *
+                     alg->bwait_time = 0.0f;                             /* 534 */
+                     break;
+                 }
++                if (++orders > PORT_ORDERS)
++                {
++                    PortScriptStopped(alg->idx, alg->bjob_no, 1);
++                    alg->bwait_time = 1.0f;
++                }
+             } while (alg->bwait_time <= 0.0f);
+         }
+     }
 diff --git a/zero_rom/zero2np/src/ingame/ingame.c b/zero_rom/zero2np/src/ingame/ingame.c
 index b4e2cf9..cdaef0f 100644
 --- a/zero_rom/zero2np/src/ingame/ingame.c
@@ -4054,7 +4441,7 @@ index e37fe69..d040231 100644
  }
  
 diff --git a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
-index 6798189..4676460 100644
+index 6798189..c0a0803 100644
 --- a/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
 +++ b/zero_rom/zero2np/src/miopan/rendering/miopan_graph3d.cpp
 @@ -1,12 +1,20 @@
@@ -4092,15 +4479,21 @@ index 6798189..4676460 100644
  
  #include <SDL3/SDL_cpuinfo.h>
  #include <SDL3/SDL_mutex.h>
-@@ -33,6 +47,7 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
+@@ -33,7 +47,13 @@ extern unsigned int g_gra3dVu1ImageSerial; /* gra3d.c */
  #include <cstdlib>
  #include <deque>
  #include <optional>
 +#include <memory>
  #include <unordered_map>
++#ifdef __3DS__
++#include "fastmap_3ds.h"
++#else
++template <class K, class V> using FastMap = std::unordered_map<K, V>;
++#endif
  #include <vector>
  
-@@ -984,6 +999,10 @@ void ExpandVu1Snapshot(MioPanLightState *state,
+ /* Index of the apProcUnitHead[] chain currently being drawn, set by the
+@@ -984,6 +1004,10 @@ void ExpandVu1Snapshot(MioPanLightState *state,
   * evaluate one law rather than two, and the packing is the microcode's: an
   * unused lane carries a zero colour and a zero bTimes and so contributes
   * nothing. */
@@ -4111,7 +4504,7 @@ index 6798189..4676460 100644
  int BuildFragmentLightState(MioPanLightState *state,
                              const float *local_world)
  {
-@@ -1003,7 +1022,22 @@ int BuildFragmentLightState(MioPanLightState *state,
+@@ -1003,7 +1027,22 @@ int BuildFragmentLightState(MioPanLightState *state,
          return 0;
      }
  
@@ -4135,7 +4528,7 @@ index 6798189..4676460 100644
      gra3dSnapshotVu1Lighting(&vu);
  
      int terms;
-@@ -1031,6 +1065,15 @@ int BuildFragmentLightState(MioPanLightState *state,
+@@ -1031,6 +1070,15 @@ int BuildFragmentLightState(MioPanLightState *state,
  
      ExpandVu1Snapshot(state, vu);
      state->config[2] = terms;
@@ -4151,7 +4544,7 @@ index 6798189..4676460 100644
  
      /* Widen whichever positional types the shader is about to evaluate, past
       * the three lanes _SelectLightByType() left in the snapshot.  Anything the
-@@ -1876,6 +1919,18 @@ void AppendRuntimePreloadedMesh(unsigned int stream,
+@@ -1876,6 +1924,18 @@ void AppendRuntimePreloadedMesh(unsigned int stream,
   *  resident unit is the streamed unit by construction; all that changes is
   *  where its vertices live.
   * ======================================================================== */
@@ -4170,7 +4563,7 @@ index 6798189..4676460 100644
  struct ResidentPresetUnit
  {
      /* The VUVN latched when this unit was decoded.  A walker that hands over
-@@ -1888,6 +1943,7 @@ struct ResidentPresetUnit
+@@ -1888,6 +1948,7 @@ struct ResidentPresetUnit
  #ifdef __vita__
      float bounds[6];            /* object space: min x y z, max x y z */
      PacketNote packet;
@@ -4178,7 +4571,42 @@ index 6798189..4676460 100644
  #endif
  };
  
-@@ -2014,6 +2070,11 @@ inline UnitSlot &UnitSlotOf(const SGDPROCUNITHEADER *mesh)
+@@ -1900,7 +1961,7 @@ struct ResidentTextureBinding
+      * model's own sends do not cover what its TEX0s read.  This model keeps
+      * sending its textures to the GS in this mode from now on. */
+     bool refused = false;
+-    std::unordered_map<uint64_t, const void *> textures;
++    FastMap<uint64_t, const void *> textures;
+ };
+ 
+ /* A TRI2 or monotone TRI2 unit as LoadTRI2Files() hands it over: its first
+@@ -1917,7 +1978,7 @@ struct ResidentPresetModel
+     bool geometry_tried = false;
+     unsigned int mesh = 0;              /* renderer handle; 0 = stream it */
+     unsigned long long built_frame = 0;
+-    std::unordered_map<const SGDPROCUNITHEADER *, ResidentPresetUnit> units;
++    FastMap<const SGDPROCUNITHEADER *, ResidentPresetUnit> units;
+ 
+     /* Textures: every TEX0 the model's own units carry, its TRI2 and
+      * monotone TRI2 units, and what those TEX0s resolved to -- once for
+@@ -1964,14 +2025,14 @@ bool SendsNoTri2(const ResidentPresetModel &model, int monotone)
+  * sgdRemap(), which calls MioPan_Graph3dInvalidateSkinCache() on that address
+  * before anything can walk it.  A different model at a reused address cannot
+  * be drawn without first retiring the old entry. */
+-std::unordered_map<const SGDFILEHEADER *, ResidentPresetModel>
++FastMap<const SGDFILEHEADER *, ResidentPresetModel>
+     s_resident_models;
+ 
+ /* Owners invalidated within a frame of being built -- gra3dChangeST() every
+  * frame, i.e. scrolling water and light shafts.  Rebuilding one of those each
+  * frame costs more than streaming it, so it streams until the frame stored
+  * here. */
+-std::unordered_map<const SGDFILEHEADER *, unsigned long long>
++FastMap<const SGDFILEHEADER *, unsigned long long>
+     s_resident_volatile_until;
+ 
+ /* 30 fps logical frames.  A model the walker has not drawn for a minute is
+@@ -2014,6 +2075,11 @@ inline UnitSlot &UnitSlotOf(const SGDPROCUNITHEADER *mesh)
  }
  #endif
  
@@ -4190,7 +4618,7 @@ index 6798189..4676460 100644
  void SweepIdleResidentModels(unsigned long long frame)
  {
      if (frame < s_resident_last_sweep + kResidentSweepInterval)
-@@ -2021,10 +2082,15 @@ void SweepIdleResidentModels(unsigned long long frame)
+@@ -2021,10 +2087,15 @@ void SweepIdleResidentModels(unsigned long long frame)
          return;
      }
      s_resident_last_sweep = frame;
@@ -4207,7 +4635,7 @@ index 6798189..4676460 100644
          {
              MioPan_RendererReleaseResidentMesh(it->second.mesh);
              it = s_resident_models.erase(it);
-@@ -2050,6 +2116,9 @@ void SweepIdleResidentModels(unsigned long long frame)
+@@ -2050,6 +2121,9 @@ void SweepIdleResidentModels(unsigned long long frame)
              ++it;
          }
      }
@@ -4217,7 +4645,7 @@ index 6798189..4676460 100644
  }
  
  /* The streamed path's normal, as EncodeMeshNormal() leaves it: unit length,
-@@ -2569,6 +2638,9 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
+@@ -2569,6 +2643,9 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
      ResidentPresetModel &model = RegisterResidentPresetModel(owner, frame);
  #ifdef __vita__
      UnitSlot &slot = UnitSlotOf(mesh);
@@ -4227,7 +4655,27 @@ index 6798189..4676460 100644
      if (g_vitaOpt7 && slot.mesh == mesh && slot.generation == s_unit_generation &&
          slot.model == &model && slot.unit->vuvn == vuvn && model.mesh != 0)
      {
-@@ -2911,6 +2983,33 @@ Tim2Source &RegisterTim2Source(void *source, int kind)
+@@ -2601,7 +2678,7 @@ bool FindResidentPresetUnit(SGDFILEHEADER *owner,
+         return false;
+     }
+     *out_mesh = model.mesh;
+-    *out_unit = unit->second;
++    if (out_unit != nullptr) *out_unit = unit->second;
+ #ifdef __vita__
+     s_found_unit = &unit->second;
+     slot = {mesh, &model, s_found_unit, s_unit_generation};
+@@ -2796,8 +2873,8 @@ struct Tim2Source
+     int mode = 0;
+ };
+ 
+-std::unordered_map<const void *, Tim2Source> s_tim2_sources;
+-std::unordered_map<const SGDFILEHEADER *, const void *> s_tim2_owner_source;
++FastMap<const void *, Tim2Source> s_tim2_sources;
++FastMap<const SGDFILEHEADER *, const void *> s_tim2_owner_source;
+ 
+ /* The last send that went through, and the frame's GS upload count when it
+  * finished; the pack's texels are in GS memory while nothing has followed.
+@@ -2911,6 +2988,33 @@ Tim2Source &RegisterTim2Source(void *source, int kind)
      return found->second;
  }
  
@@ -4261,7 +4709,7 @@ index 6798189..4676460 100644
  void RetireTim2Source(const void *source)
  {
      const auto found = s_tim2_sources.find(source);
-@@ -3167,6 +3266,110 @@ void VerifyPacketNote(const SGDPROCUNITHEADER *mesh, const _SGDVUMESHCOLORDATA *
+@@ -3167,6 +3271,110 @@ void VerifyPacketNote(const SGDPROCUNITHEADER *mesh, const _SGDVUMESHCOLORDATA *
  }
  #endif
  
@@ -4372,7 +4820,7 @@ index 6798189..4676460 100644
  extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
                                               SGDPROCUNITHEADER *vuvn,
                                               SGDPROCUNITHEADER *mesh,
-@@ -3190,7 +3393,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3190,7 +3398,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
      int                   static_vertex_count;
      int                   fragment_terms;
      bool                  fragment_lighting;
@@ -4384,7 +4832,44 @@ index 6798189..4676460 100644
  
      if (owner == nullptr || vuvn == nullptr || mesh == nullptr ||
          local_world == nullptr)
-@@ -3327,6 +3534,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3227,7 +3439,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+                                          mesh_data->sOffsetToPrim);
+     tex0 = nullptr;
+     unsigned int resident_mesh = 0;
++#ifdef __3DS__
++    /* PORT: looked at where it is.  The copy, with its shared pointer, cost a third of a millisecond a step. */
++    static const ResidentPresetUnit no_unit{};
++    const ResidentPresetUnit *unit_now = &no_unit;
++#define resident (*unit_now)
++#define RESIDENT_IS(unit) unit_now = (unit)
++#define RESIDENT_OUT nullptr
++#else
+     ResidentPresetUnit resident{};
++#define RESIDENT_IS(unit) resident = *(unit)
++#define RESIDENT_OUT &resident
++#endif
+     bool have_resident = false, found_early = false;
+ #ifdef __vita__
+     /* The resident unit first: it may hold what the packet says. */
+@@ -3237,7 +3460,7 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+     if (g_vitaOpt2)
+     {
+         have_resident =
+-            FindResidentPresetUnit(owner, vuvn, mesh, &resident_mesh, &resident);
++            FindResidentPresetUnit(owner, vuvn, mesh, &resident_mesh, RESIDENT_OUT);
+         found_early = true;
+         if (have_resident)
+         {
+@@ -3319,7 +3542,7 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+         {
+             return;
+         }
+-        resident = *s_found_unit;
++        RESIDENT_IS(s_found_unit);
+         unit_bounds = culled == 0 ? nullptr : resident.bounds;
+     }
+ #endif
+@@ -3327,6 +3550,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
      /* A shadow receiver's pipeline takes neither the colours nor the lights,
       * so neither is built for one. */
      const bool receiver = MioPan_RendererShadowReceiverActive() != 0;
@@ -4403,7 +4888,21 @@ index 6798189..4676460 100644
      fragment_terms =
          receiver ? 0 : BuildFragmentLightState(&fragment_lights, local_world);
      fragment_lighting = fragment_terms != 0;
-@@ -3397,6 +3616,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+@@ -3354,11 +3589,11 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+     if (!found_early)
+     {
+         have_resident =
+-            FindResidentPresetUnit(owner, vuvn, mesh, &resident_mesh, &resident);
++            FindResidentPresetUnit(owner, vuvn, mesh, &resident_mesh, RESIDENT_OUT);
+ #ifdef __vita__
+         if (have_resident)
+         {
+-            resident = *s_found_unit;
++            RESIDENT_IS(s_found_unit);
+         }
+ #endif
+     }
+@@ -3397,6 +3632,18 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
                           fragment_lighting ? &fragment_lights : nullptr,
                           receiver);
  
@@ -4422,7 +4921,17 @@ index 6798189..4676460 100644
      {
          /* For the colour walk only, as the kernel lights through it. */
          std::optional<HostWorldTransform> world;
-@@ -3633,7 +3864,454 @@ static bool DrawRuntimeMeshIndexed(const sceGsTex0 *tex0,
+@@ -3481,6 +3728,9 @@ extern "C" void MioPan_Graph3dDrawPresetMesh(SGDFILEHEADER *owner,
+                         local_world,
+                         fragment_lighting ? &fragment_lights : nullptr,
+                         bound_texture);
++#undef resident
++#undef RESIDENT_IS
++#undef RESIDENT_OUT
+ }
+ 
+ /* Scratch for DrawRuntimeMeshIndexed(), kept across calls so a character's
+@@ -3633,7 +3883,454 @@ static bool DrawRuntimeMeshIndexed(const sceGsTex0 *tex0,
      return true;
  }
  
@@ -4878,7 +5387,7 @@ index 6798189..4676460 100644
  namespace
  {
  /* The vertices of one moving unit, to be copied into stream memory. */
-@@ -3998,7 +4676,11 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -3998,7 +4695,11 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      sceGsTex0             tex0_value;
      const sceGsTex0      *tex0;
      RUNTIME_VERTEX_COLORS &colors = s_mesh_decode_scratch.lighting;
@@ -4890,7 +5399,7 @@ index 6798189..4676460 100644
      int                   mesh_type;
      int                   mesh_family;
      int                   num_mesh;
-@@ -4047,7 +4729,7 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4047,7 +4748,7 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      const MioPanLightState *fragment_lights_p =
          fragment_lighting ? &fragment_lights : nullptr;
  
@@ -4899,7 +5408,7 @@ index 6798189..4676460 100644
      /* Unlit debug views and white meshes stay on the CPU path. */
      if (!fragment_lighting && !g_dbg_nolighting && !g_dbg_flatcolor && VitaLitEnabled() &&
          MioPan_RendererGetIndexedStreams())
-@@ -4068,6 +4750,22 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4068,6 +4769,22 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
      }
  #endif
  
@@ -4922,7 +5431,7 @@ index 6798189..4676460 100644
      if (mesh_family == 0x80 || mesh_family == 0x82)
      {
          BuildRuntimeVertexColors(
-@@ -4087,6 +4785,13 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4087,6 +4804,13 @@ void DrawRuntimeMesh(SGDFILEHEADER *owner,
              fragment_lights_p);
      }
  
@@ -4936,7 +5445,7 @@ index 6798189..4676460 100644
      if (DrawRuntimeMeshIndexed(tex0, bound_texture, vuvn, mesh, mesh_family,
                                 local_world, fragment_lights_p, post_positions,
                                 post_normals, colors))
-@@ -4424,6 +5129,30 @@ void MioPan_Graph3dDrawRuntimeMesh(SGDFILEHEADER *owner,
+@@ -4424,6 +5148,30 @@ void MioPan_Graph3dDrawRuntimeMesh(SGDFILEHEADER *owner,
      DrawRuntimeMesh(owner, vuvn, mesh, local_world, nullptr, nullptr);
  }
  
@@ -5965,3 +6474,28 @@ index 9bde0ce..6a7c54c 100644
          SleepThread();
      }
  }
+diff --git a/zero_rom/zero2np/src/system/iop/utility2i.c b/zero_rom/zero2np/src/system/iop/utility2i.c
+index 2d2ee79..cd5202a 100644
+--- a/zero_rom/zero2np/src/system/iop/utility2i.c
++++ b/zero_rom/zero2np/src/system/iop/utility2i.c
+@@ -24,6 +24,7 @@
+ #include <sysclib.h>                /* tolower / strcpy / strlen / vsprintf */
+ 
+ static void (*print_warning_func)(char *) = 0;                               /* data 320 */
++extern "C" void PortGameError(const char *text);
+ static void (*print_assert_func)(char *)  = 0;                               /* data 324 */
+ static char   g_cComment[300];                                               /* bss 1fc0 */
+ 
+@@ -307,11 +308,7 @@ void PrintAssertReal(char *str, ...)
+         return;
+     }
+ 
+-    printf("<<assert>>\n");
+-    printf("%s\n", buf);
+-
+-    for (;;)
+-        ;
++    PortGameError(buf); /* see common/utility2.c */
+ }
+ 
+ /* --------------------------------------------------------------------------

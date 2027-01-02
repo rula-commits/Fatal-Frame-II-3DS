@@ -12,7 +12,7 @@ The compiler is arm-none-eabi-gcc 13.2.1. Other versions have not been tried.
 - After a change in `port/` or `game/`, run `build.sh` again: it compiles only what changed.
 - Changed a header? Delete `obj/game2` and `obj/game2_lto` first.
 - To save changes made in `game/`: `git -C game add -N . && git -C game diff > patches/ff2vita-3ds.patch`
-- The program code must stay under 3 MB, so menus and SDL are compiled for size.
+- The program code and its unwind tables must end below 0x400000 (3 MB), so menus and SDL are compiled for size. The linker checks it: past it the app dies at the start on a console, though not in an emulator.
 - Shaders are in `port/shaders/`, and their assembled form in `port/*_shbin.h` (made with picasso d522455). After changing one, run `bash port/make_shaders.sh /path/to/picasso`: the build does not do it by itself.
 - The menu's letters are in `port/panel_font.h`; `python3 port/make_font.py` makes them again from `port/fonts/`.
 - `tools/panel_test/test.cpp` draws every page of the menu on a PC: `g++ -funsigned-char port/panel_3ds.cpp tools/panel_test/test.cpp -o obj/panel_test && obj/panel_test obj`.

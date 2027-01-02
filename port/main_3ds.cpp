@@ -1132,8 +1132,47 @@ static u32 RawButtons(void)
  * The tap thread runs whatever happens to the game.  No step for ten seconds: it
  * writes where everything stood to stuck.txt, and from then on START+SELECT, held,
  * leaves at once, since the game can no longer answer them itself. */
+extern "C" u32 __exidx_start;
 extern "C" { const char *volatile port_where = "starting"; void MioPan_LogFlush(void); }
 extern "C" unsigned int port_step;
+/* Where a thread is cannot be asked for here, but its stack can be read: every word on it that
+ * comes right after a call in the program's code.  Oldest first; what the thread has left again
+ * follows after what it is in, so read until the chain breaks (tools/where.py finds the names). */
+static const u32 *s_main_top;
+static void StackNote(FILE *f, const char *who, const u32 *top, u32 bytes)
+{
+    const u32 from = 0x00100000, to = (u32)&__exidx_start & ~0xfffu; /* code only */
+    fprintf(f, "%s:", who);
+    int n = 0;
+    for (const u32 *p = top; n < 160 && p > top - bytes / 4; p--) {
+        const u32 w = *(const volatile u32 *)p;
+        if ((w & 3) != 0 || w < from + 4 || w >= to) continue;
+        const u32 call = *(const volatile u32 *)(w - 4);
+        const bool bl = (call & 0x0f000000u) == 0x0b000000u || (call & 0xfe000000u) == 0xfa000000u || (call & 0x0ffffff0u) == 0x012fff30u;
+        if (bl) { fprintf(f, " %lx", (unsigned long)w); n++; }
+    }
+    fprintf(f, "\n");
+}
+/* The game found something wrong.  On the PS2 it then stops for good; here it says so and goes on. */
+extern "C" void PortGameError(const char *text)
+{
+    static int said;
+    if (said++ < 30) { VitaLog("GAME ERROR (the PS2 would stop here): %s", text); MioPan_LogFlush(); }
+}
+extern "C" void PortScriptStopped(int ghost, int order, int blink)
+{
+    static int said;
+    if (said++ < 30) { VitaLog("GAME ERROR: ghost %d's %s never waits, at order %02x; made to", ghost, blink ? "blink" : "script", order); MioPan_LogFlush(); }
+}
+extern "C" int PortAngle(float *a)
+{
+    if (__builtin_expect(__builtin_fabsf(*a) < 1.0e5f, 1)) return 1;
+    static int said;
+    if (said++ < 10) VitaLog("GAME ERROR: an angle of %g, made 0", (double)*a);
+    *a = 0.0f;
+    return 1;
+}
+
 static void WatchStep(u32 buttons)
 {
     static unsigned step;
@@ -1154,11 +1193,13 @@ static void WatchStep(u32 buttons)
         const u64 chip = __atomic_load_n(&g_chip_since, __ATOMIC_RELAXED);
         FILE *f = fopen(DATA_DIR "stuck.txt", "w");
         if (f) {
-            fprintf(f, "test 61: no step for ten seconds (this can also be slow loading)\n");
+            fprintf(f, "test 65: no step for ten seconds (this can also be slow loading)\n");
             fprintf(f, "step %u, the game was at: %s\n", at, port_where);
             fprintf(f, "drawing core: call %08lx, %lu words waiting\n", (unsigned long)running, (unsigned long)left);
             fprintf(f, "graphics chip: %s", chip ? "being waited for, " : "not being waited for\n");
             if (chip) fprintf(f, "%lu ms\n", (unsigned long)((svcGetSystemTick() - chip) / (SYSCLOCK_ARM11 / 1000)));
+            fflush(f); /* should what follows go wrong, this much is there */
+            if (s_main_top) StackNote(f, "the game's calls", s_main_top, 96 * 1024);
             fclose(f);
         }
         MioPan_LogFlush();
@@ -1416,7 +1457,7 @@ void MioPan_LogInit(void)
     std::set_terminate(Terminate);
     bool n3ds = false; APT_CheckNew3DS(&n3ds);
     osSetSpeedupEnable(true);
-    VitaLog("Fatal Frame II 3DS, test 61 (steadier auto)");
+    VitaLog("Fatal Frame II 3DS, test 65 (tidied up)");
     VitaLog("built %s %s, %s", __DATE__, __TIME__, n3ds ? "New 3DS" : "OLD 3DS");
     VitaLog("log: %s", s_log ? "sdmc:/fatalframe2/log.txt" : "FAILED TO OPEN");
     VitaLogMemory("boot");
@@ -1590,6 +1631,7 @@ int MioPan_RmlGameFilesTick(void)
         LoadCamera();
     }
     /* Runs once a tick: answer HOME and sleep, and let START+SELECT quit. */
+    if (!s_main_top) s_main_top = (const u32 *)(((u32)__builtin_frame_address(0) + 512) & ~3u); /* the step's calls lie below */
     bool quit = !aptMainLoop();
     hidScanInput();
     port_where = "the menu";
